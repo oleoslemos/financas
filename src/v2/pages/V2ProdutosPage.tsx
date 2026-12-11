@@ -9,6 +9,8 @@ import {
   exportProductsToCSV,
   normalizeFornecedor,
   generateNextSkuForList,
+  formatGradeVariacaoLabel,
+  lastSaveProductError,
   V2Product,
   ProductType,
   ProductVariation,
@@ -93,11 +95,24 @@ export function V2ProdutosPage() {
         { fabrica: number; vendas: number; opcFabrica: number; opcVendas: number }
       > = {}
       activeTable.items.forEach((item) => {
-        priceMap[item.product_id] = {
-          fabrica: item.tabela_fabrica || 0,
-          vendas: item.tabela_vendas_sul || 0,
-          opcFabrica: item.valor_fabrica_opcional || 0,
-          opcVendas: item.valor_venda_opcional || 0,
+        const cur = priceMap[item.product_id]
+        const fab = item.tabela_fabrica || 0
+        const vend = item.tabela_vendas_sul || 0
+        if (!cur) {
+          priceMap[item.product_id] = {
+            fabrica: fab,
+            vendas: vend,
+            opcFabrica: item.valor_fabrica_opcional || 0,
+            opcVendas: item.valor_venda_opcional || 0,
+          }
+        } else {
+          // Para produtos com Grade, exibe o menor preço base da grade
+          priceMap[item.product_id] = {
+            fabrica: fab > 0 && (cur.fabrica === 0 || fab < cur.fabrica) ? fab : cur.fabrica,
+            vendas: vend > 0 && (cur.vendas === 0 || vend < cur.vendas) ? vend : cur.vendas,
+            opcFabrica: cur.opcFabrica || item.valor_fabrica_opcional || 0,
+            opcVendas: cur.opcVendas || item.valor_venda_opcional || 0,
+          }
         }
       })
       setActivePrices(priceMap)
@@ -320,18 +335,20 @@ export function V2ProdutosPage() {
     }))
   }
 
-  // ── VARIATION FORM HELPERS ──
+  // ── VARIATION / GRADE FORM HELPERS ──
   const addVariationRow = () => {
     const count = form.variations.length + 1
     const newVar: ProductVariation = {
-      id: 'v-' + Date.now() + '-' + count,
-      name: `Nova Variação ${count}`,
-      sku: `${form.code_sku || 'EKO-PRD'}-V${count}`,
+      id: 'var-' + Date.now() + '-' + count,
+      name: `Dimensão ${count}`,
+      grade: '',
+      variacao: '',
+      sku: `${form.code_sku || 'EKO-PRD'}-G${count}`,
       cost_price: form.cost_price || 0,
       sale_price: form.sale_price || 0,
-      dim_width_cm: 138,
-      dim_length_cm: 188,
-      dim_height_cm: 41,
+      opcional_nome: form.opcional_nome || null,
+      opcional_valor_fabrica: form.opcional_valor_fabrica || 0,
+      opcional_valor_venda: form.opcional_valor_venda || 0,
     }
     setForm((prev) => ({ ...prev, variations: [...prev.variations, newVar] }))
   }
@@ -339,7 +356,18 @@ export function V2ProdutosPage() {
   const updateVariationRow = (id: string, field: keyof ProductVariation, value: string | number | null) => {
     setForm((prev) => ({
       ...prev,
-      variations: prev.variations.map((v) => (v.id === id ? { ...v, [field]: value } : v)),
+      variations: prev.variations.map((v) => {
+        if (v.id !== id) return v
+        const updated = { ...v, [field]: value }
+        if (field === 'grade' || field === 'variacao') {
+          updated.name =
+            formatGradeVariacaoLabel(
+              field === 'grade' ? (value as string | null) : updated.grade,
+              field === 'variacao' ? (value as string | null) : updated.variacao
+            ) || updated.name
+        }
+        return updated
+      }),
     }))
   }
 
@@ -420,12 +448,19 @@ export function V2ProdutosPage() {
     setSaving(true)
 
     const isPriceManagedByTable = Boolean(editingProd && activePrices[editingProd.id])
-    const finalCostPrice = isPriceManagedByTable
+    let finalCostPrice = isPriceManagedByTable
       ? activePrices[editingProd!.id].fabrica
       : Number(form.cost_price) || 0
     let finalSalePrice = isPriceManagedByTable
       ? activePrices[editingProd!.id].vendas
       : Number(form.sale_price) || 0
+
+    if (form.type === 'VARIACAO' && form.variations.length > 0) {
+      const sales = form.variations.map((v) => Number(v.sale_price) || 0).filter((s) => s > 0)
+      const costs = form.variations.map((v) => Number(v.cost_price) || 0).filter((c) => c > 0)
+      if (sales.length > 0) finalSalePrice = Math.min(...sales)
+      if (costs.length > 0) finalCostPrice = Math.min(...costs)
+    }
 
     if (form.type === 'KIT' && form.kit_price_mode === 'AUTO') {
       finalSalePrice = form.kit_items.reduce((sum, i) => sum + i.quantity * i.unit_price, 0)
@@ -447,8 +482,11 @@ export function V2ProdutosPage() {
       name: form.name.trim(),
       type: form.type,
       product_line: finalLine,
-      grade: form.grade.trim() || null,
-      variacao: form.variacao.trim() || null,
+      grade:
+        form.type === 'VARIACAO'
+          ? `${form.variations.length} opções`
+          : form.grade.trim() || null,
+      variacao: form.type === 'VARIACAO' ? null : form.variacao.trim() || null,
       opcional_nome: form.opcional_nome.trim() || null,
       opcional_valor_fabrica: Number(form.opcional_valor_fabrica) || 0,
       opcional_valor_venda: Number(form.opcional_valor_venda) || 0,
@@ -471,10 +509,17 @@ export function V2ProdutosPage() {
     setSaving(false)
     setModalOpen(false)
     await loadData()
-    showToast({
-      type: 'success',
-      text: editingProd ? 'Produto atualizado com sucesso!' : 'Produto cadastrado com sucesso!',
-    })
+    if (lastSaveProductError) {
+      showToast({
+        type: 'error',
+        text: `Salvo localmente, mas erro no Supabase: ${lastSaveProductError}`,
+      })
+    } else {
+      showToast({
+        type: 'success',
+        text: editingProd ? 'Produto atualizado com sucesso!' : 'Produto cadastrado com sucesso!',
+      })
+    }
   }
 
   const handleToggleActive = async (p: V2Product) => {
@@ -854,7 +899,7 @@ export function V2ProdutosPage() {
                         : '!bg-slate-100 !text-slate-600 hover:!bg-slate-200'
                     }`}
                   >
-                    {t === 'VARIACAO' ? 'VARIAÇÃO' : t}
+                    {t === 'VARIACAO' ? 'GRADE' : t}
                   </button>
                 ))}
               </div>
@@ -1009,7 +1054,9 @@ export function V2ProdutosPage() {
                                           : 'bg-amber-50 text-amber-700 border-amber-200'
                                       }`}
                                     >
-                                      {p.type === 'VARIACAO' ? 'VARIAÇÃO' : p.type}
+                                      {p.type === 'VARIACAO'
+                                        ? `GRADE (${p.variations?.length || 0})`
+                                        : p.type}
                                     </span>
                                   )}
                                 </div>
@@ -1093,28 +1140,40 @@ export function V2ProdutosPage() {
                               {p.type === 'VARIACAO' && p.variations && (
                                 <div className="space-y-2">
                                   <p className="text-[11px] font-black uppercase tracking-wider text-purple-800">
-                                    Variações de Tamanho &amp; Preço ({p.variations.length})
+                                    Grade de Dimensões / Variações &amp; Opcionais ({p.variations.length})
                                   </p>
                                   <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
-                                    {p.variations.map((v) => (
-                                      <div
-                                        key={v.id}
-                                        className="bg-white p-2.5 rounded-xl border border-purple-100 text-xs shadow-2xs flex justify-between items-center"
-                                      >
-                                        <div>
-                                          <p className="font-bold text-slate-800">{v.name}</p>
-                                          <p className="text-[10px] text-slate-400 font-mono">{v.sku}</p>
+                                    {p.variations.map((v) => {
+                                      const opcNome = v.opcional_nome || p.opcional_nome
+                                      const opcVenda = v.opcional_valor_venda ?? p.opcional_valor_venda ?? 0
+                                      return (
+                                        <div
+                                          key={v.id}
+                                          className="bg-white p-2.5 rounded-xl border border-purple-100 text-xs shadow-2xs flex justify-between items-start gap-2"
+                                        >
+                                          <div className="min-w-0">
+                                            <p className="font-bold text-slate-800 truncate">
+                                              {v.grade || v.name}
+                                              {v.variacao ? ` · ${v.variacao}` : ''}
+                                            </p>
+                                            <p className="text-[10px] text-slate-400 font-mono">{v.sku}</p>
+                                            {opcNome && (
+                                              <p className="text-[10px] text-emerald-700 font-semibold mt-0.5 truncate">
+                                                + {opcNome}{opcVenda > 0 ? ` (${formatCurrency(opcVenda)})` : ''}
+                                              </p>
+                                            )}
+                                          </div>
+                                          <div className="text-right shrink-0">
+                                            <p className="font-bold text-emerald-700">
+                                              {formatCurrency(v.sale_price)}
+                                            </p>
+                                            <p className="text-[10px] text-slate-400">
+                                              Fábrica: {formatCurrency(v.cost_price)}
+                                            </p>
+                                          </div>
                                         </div>
-                                        <div className="text-right">
-                                          <p className="font-bold text-emerald-700">
-                                            {formatCurrency(v.sale_price)}
-                                          </p>
-                                          <p className="text-[10px] text-slate-400">
-                                            Fábrica: {formatCurrency(v.cost_price)}
-                                          </p>
-                                        </div>
-                                      </div>
-                                    ))}
+                                      )
+                                    })}
                                   </div>
                                 </div>
                               )}
@@ -1296,7 +1355,7 @@ export function V2ProdutosPage() {
                     }`}
                   >
                     <Layers className="h-4 w-4" />
-                    Com Variação
+                    Com Grade
                   </button>
 
                   <button
@@ -1604,14 +1663,14 @@ export function V2ProdutosPage() {
                 </div>
               </div>
 
-              {/* ── MODE 2: VARIAÇÕES ── */}
+              {/* ── MODE 2: GRADE / VARIAÇÕES ── */}
               {form.type === 'VARIACAO' && (
                 <div className="bg-purple-50/60 p-4 rounded-2xl border border-purple-200 space-y-3">
                   <div className="flex items-center justify-between">
                     <div>
                       <h4 className="text-xs font-black uppercase text-purple-900 tracking-wide flex items-center gap-1.5">
                         <Layers className="h-4 w-4 text-purple-700" />
-                        Lista de Variações do Grupo ({form.variations.length})
+                        Grade de Dimensões / Variações ({form.variations.length})
                       </h4>
                     </div>
                     <button
@@ -1620,47 +1679,53 @@ export function V2ProdutosPage() {
                       className="!w-auto px-3 py-1.5 rounded-xl text-xs font-bold bg-purple-600 text-white hover:bg-purple-700 transition flex items-center gap-1 shadow-2xs"
                     >
                       <Plus className="h-3.5 w-3.5" />
-                      Adicionar Variação
+                      Adicionar Item na Grade
                     </button>
                   </div>
 
-                  <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                  <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
                     {form.variations.map((v) => (
                       <div
                         key={v.id}
                         className="bg-white p-3 rounded-xl border border-purple-200 text-xs space-y-2 shadow-2xs"
                       >
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
                           <div className="sm:col-span-2">
                             <label className="block font-bold text-slate-700 text-[10px] mb-0.5">
-                              Descrição da Variação (ex: Casal 1,38m x 1,88m x 41cm)
+                              Grade / Dimensão (ex: 0,88 x 1,88 x 0,40m)
                             </label>
                             <input
                               type="text"
-                              value={v.name}
-                              onChange={(e) => updateVariationRow(v.id, 'name', e.target.value)}
+                              value={v.grade ?? v.name}
+                              onChange={(e) => updateVariationRow(v.id, 'grade', e.target.value)}
                               className="w-full rounded-lg px-2.5 py-1.5 border border-slate-200 font-semibold"
                             />
                           </div>
                           <div>
-                            <div className="flex items-center justify-between mb-0.5">
-                              <label className="font-bold text-slate-700 text-[10px]">
-                                SKU Variação
-                              </label>
-                              <span className="text-[9px] font-bold text-purple-600 bg-purple-100 px-1.5 py-0.2 rounded">
-                                Auto
-                              </span>
-                            </div>
+                            <label className="block font-bold text-slate-700 text-[10px] mb-0.5">
+                              Variação (ex: 34/35)
+                            </label>
+                            <input
+                              type="text"
+                              value={v.variacao || ''}
+                              onChange={(e) => updateVariationRow(v.id, 'variacao', e.target.value)}
+                              className="w-full rounded-lg px-2.5 py-1.5 border border-slate-200 font-semibold"
+                            />
+                          </div>
+                          <div>
+                            <label className="font-bold text-slate-700 text-[10px] block mb-0.5">
+                              SKU Grade
+                            </label>
                             <input
                               type="text"
                               readOnly
-                              value={v.sku || `${form.code_sku}-V`}
+                              value={v.sku || `${form.code_sku}-G`}
                               className="w-full rounded-lg px-2.5 py-1.5 border border-slate-200 bg-slate-50 font-mono text-slate-600 text-xs cursor-not-allowed select-none"
                             />
                           </div>
                         </div>
 
-                        <div className="grid grid-cols-3 gap-2">
+                        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 items-end">
                           <div>
                             <label className="block font-bold text-slate-600 text-[10px] mb-0.5">
                               Valor Fábrica (R$)
@@ -1688,6 +1753,36 @@ export function V2ProdutosPage() {
                               }
                               className="w-full rounded-lg px-2.5 py-1 border border-slate-200 font-bold text-emerald-800"
                             />
+                          </div>
+                          <div className="col-span-2 sm:col-span-2">
+                            <label className="block font-bold text-emerald-700 text-[10px] mb-0.5">
+                              Opcional (+ Venda R$)
+                            </label>
+                            <div className="flex gap-1">
+                              <input
+                                type="text"
+                                placeholder="Descrição opcional"
+                                value={v.opcional_nome || ''}
+                                onChange={(e) =>
+                                  updateVariationRow(v.id, 'opcional_nome', e.target.value)
+                                }
+                                className="flex-1 rounded-lg px-2 py-1 border border-emerald-200 text-[11px]"
+                              />
+                              <input
+                                type="number"
+                                step="0.01"
+                                placeholder="R$"
+                                value={v.opcional_valor_venda || ''}
+                                onChange={(e) =>
+                                  updateVariationRow(
+                                    v.id,
+                                    'opcional_valor_venda',
+                                    parseFloat(e.target.value) || 0
+                                  )
+                                }
+                                className="w-20 rounded-lg px-2 py-1 border border-emerald-200 font-bold text-emerald-800"
+                              />
+                            </div>
                           </div>
                           <div className="flex items-end justify-end">
                             <button

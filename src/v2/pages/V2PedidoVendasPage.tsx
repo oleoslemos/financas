@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import {
   ClipboardList,
   Edit3,
@@ -26,6 +27,7 @@ import {
   Copy,
   Clock,
   PackageCheck,
+  FileText,
 } from 'lucide-react'
 import { formatarMoeda } from '../../modules/lib/money'
 import { formatarData, hoje, somarDias } from '../../modules/lib/datas'
@@ -43,16 +45,29 @@ import {
   voltarPedidoVendaStatus,
   excluirPedidoVenda,
   syncPedidosVendaComSupabase,
+  getOrcamentosDaProposta,
   PedidoVenda,
   PedidoVendaItem,
+  OrcamentoProposta,
   StatusVenda,
   CanalVenda,
 } from '../services/v2PedidoVendasService'
-import { listV2Products, V2Product } from '../services/v2ProdutosService'
-import { listPriceTables, V2PriceTable } from '../services/v2TabelaPrecoService'
+import {
+  listV2Products,
+  V2Product,
+  formatGradeVariacaoLabel,
+} from '../services/v2ProdutosService'
+import {
+  listPriceTables,
+  V2PriceTable,
+  V2PriceTableItem,
+  GroupedTableProduct,
+  groupPriceTableItemsByProduct,
+} from '../services/v2TabelaPrecoService'
 import { listContasBancarias, ContaBancaria } from '../services/v2ContasBancariasService'
 import { fetchClients, createClient, BemAvivClient } from '../services/v2ClientesService'
 import { V2OrcamentosComparisonModal } from '../components/V2OrcamentosComparisonModal'
+import { GradeOpcionalConfigurator } from '../components/GradeOpcionalConfigurator'
 import { buildWhatsappUrlWithText } from '../../lib/whatsapp'
 
 const FORMAS_PAGAMENTO: string[] = [
@@ -69,9 +84,13 @@ function extrairParcelasDaForma(forma: string): number {
   return match ? parseInt(match[1], 10) : 1
 }
 
-const ABAS_STATUS: { value: 'todos' | StatusVenda; label: string }[] = [
+const ABAS_PROPOSTAS: { value: 'proposta' | 'cancelado'; label: string }[] = [
+  { value: 'proposta', label: 'EM NEGOCIAÇÃO' },
+  { value: 'cancelado', label: 'CANCELADAS' },
+]
+
+const ABAS_PEDIDOS: { value: 'todos' | StatusVenda; label: string }[] = [
   { value: 'todos', label: 'TODOS' },
-  { value: 'proposta', label: 'ORÇAMENTOS / PROPOSTAS' },
   { value: 'aprovado', label: 'APROVADOS' },
   { value: 'faturado', label: 'FATURADOS' },
   { value: 'entregue', label: 'ENTREGUES' },
@@ -127,24 +146,20 @@ export function formatarNumeroVendaExibicao(numero: string): string {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// COMPONENTE: CAMPO DE PRODUTO AUTOCOMPLETE / PESQUISÁVEL (IMAGENS 04 & 05)
+// COMPONENTE: CAMPO DE PRODUTO VINCULADO À TABELA SELECIONADA (AGRUPADO POR GRADE)
 // ─────────────────────────────────────────────────────────────────────────────
 interface ProdutoSearchInputProps {
   item: PedidoVendaItem
   index: number
-  produtos: V2Product[]
-  formTabelaPrecoNome: string
-  getPrecosDoProduto: (prodId: string, tabelaNome?: string) => { precoFabrica: number; precoVenda: number; precoSugestao: number }
-  onSelectProduct: (index: number, prodId: string) => void
+  tabelaPrecoAtiva: V2PriceTable | null
+  onSelectProductGroup: (index: number, group: GroupedTableProduct) => void
 }
 
 function ProdutoSearchInput({
   item,
   index,
-  produtos,
-  formTabelaPrecoNome,
-  getPrecosDoProduto,
-  onSelectProduct,
+  tabelaPrecoAtiva,
+  onSelectProductGroup,
 }: ProdutoSearchInputProps) {
   const [buscaTexto, setBuscaTexto] = useState(item.produto_nome || '')
   const [isOpen, setIsOpen] = useState(false)
@@ -164,25 +179,50 @@ function ProdutoSearchInput({
     return () => document.removeEventListener('mousedown', handleClickOutside)
   }, [])
 
+  const groupedCatalog = useMemo(() => {
+    return groupPriceTableItemsByProduct(tabelaPrecoAtiva?.items || [])
+  }, [tabelaPrecoAtiva])
+
   const produtosFiltrados = useMemo(() => {
-    if (!buscaTexto.trim()) return produtos.slice(0, 8)
-    const termo = buscaTexto.toLowerCase().trim()
-    return produtos
-      .filter(
-        (p) =>
-          p.name.toLowerCase().includes(termo) ||
-          (p.code_sku && p.code_sku.toLowerCase().includes(termo)) ||
-          (p.product_line && p.product_line.toLowerCase().includes(termo))
-      )
-      .slice(0, 10)
-  }, [produtos, buscaTexto])
+    if (!buscaTexto.trim()) return groupedCatalog.slice(0, 15)
+    const termo = buscaTexto
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .trim()
+    const norm = (s?: string | null) =>
+      (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+
+    return groupedCatalog
+      .filter((g) => {
+        if (
+          norm(g.productName).includes(termo) ||
+          norm(g.sku).includes(termo) ||
+          norm(g.codFornecedor).includes(termo) ||
+          norm(g.fornecedor).includes(termo) ||
+          norm(g.productLine).includes(termo)
+        ) {
+          return true
+        }
+        return g.items.some(
+          (opt) =>
+            norm(opt.grade).includes(termo) ||
+            norm(opt.variacao).includes(termo) ||
+            norm(opt.opcional).includes(termo) ||
+            norm(opt.sku).includes(termo)
+        )
+      })
+      .slice(0, 25)
+  }, [groupedCatalog, buscaTexto])
 
   return (
     <div className="space-y-1 relative" ref={dropdownRef}>
-      <label className="text-[11px] font-bold uppercase text-slate-500 flex items-center justify-between">
-        <span>Produto do Catálogo *</span>
+      <label className="text-[11px] font-bold uppercase text-slate-500 flex items-center justify-between gap-2">
+        <span>
+          Produto da Tabela ({tabelaPrecoAtiva?.name || 'Nenhuma tabela'}) *
+        </span>
         {item.produto_id && (
-          <span className="text-[10px] text-emerald-600 font-bold bg-emerald-50 px-1.5 py-0.2 rounded">
+          <span className="text-[10px] text-emerald-600 font-bold bg-emerald-50 px-1.5 py-0.2 rounded shrink-0">
             ✓ Selecionado
           </span>
         )}
@@ -197,7 +237,11 @@ function ProdutoSearchInput({
             setIsOpen(true)
           }}
           onFocus={() => setIsOpen(true)}
-          placeholder="Digite o nome ou SKU para pesquisar..."
+          placeholder={
+            groupedCatalog.length === 0
+              ? 'Nenhum produto vinculado nesta tabela de preço...'
+              : 'Digite o nome, linha, grade ou SKU da tabela ativa...'
+          }
           className="w-full rounded-xl border border-slate-200 bg-white pl-3.5 pr-8 py-2 text-xs font-semibold text-slate-800 outline-none focus:border-indigo-500 shadow-2xs transition"
         />
         <Search
@@ -207,40 +251,61 @@ function ProdutoSearchInput({
       </div>
 
       {isOpen && (
-        <div className="absolute top-full left-0 right-0 mt-1 z-30 max-h-60 overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-xl py-1 divide-y divide-slate-100">
-          {produtosFiltrados.length > 0 ? (
-            produtosFiltrados.map((p) => {
-              const precos = getPrecosDoProduto(p.id, formTabelaPrecoNome)
-              return (
-                <button
-                  key={p.id}
-                  type="button"
-                  onClick={() => {
-                    onSelectProduct(index, p.id)
-                    setBuscaTexto(p.name)
-                    setIsOpen(false)
-                  }}
-                  className="w-full text-left px-3.5 py-2.5 hover:bg-indigo-50/80 transition flex items-center justify-between gap-2"
-                >
-                  <div className="min-w-0">
-                    <p className="text-xs font-bold text-slate-900 truncate">{p.name}</p>
-                    <div className="flex items-center gap-2 mt-0.5 text-[10px] text-slate-500">
-                      {p.code_sku && <span className="bg-slate-100 px-1 rounded font-mono">{p.code_sku}</span>}
-                      {p.product_line && <span>Linha: {p.product_line}</span>}
-                    </div>
-                  </div>
-                  <div className="text-right shrink-0">
-                    <span className="text-xs font-black text-indigo-700 block">
-                      {formatarMoeda(precos.precoSugestao)}
+        <div className="absolute top-full left-0 right-0 mt-1 z-30 max-h-64 overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-xl py-1 divide-y divide-slate-100">
+          {groupedCatalog.length === 0 ? (
+            <div className="px-4 py-4 text-center text-xs text-amber-700 bg-amber-50/50 font-semibold">
+              A tabela <strong>{tabelaPrecoAtiva?.name || 'selecionada'}</strong> não possui produtos vinculados. Importe ou sincronize produtos em Tabela de Preço.
+            </div>
+          ) : produtosFiltrados.length > 0 ? (
+            produtosFiltrados.map((g) => (
+              <button
+                key={g.groupKey}
+                type="button"
+                onClick={() => {
+                  onSelectProductGroup(index, g)
+                  setIsOpen(false)
+                }}
+                className="w-full text-left px-3.5 py-2.5 hover:bg-indigo-50/80 transition flex items-center justify-between gap-2"
+              >
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-slate-900 truncate">{g.productName}</p>
+                  <div className="flex items-center gap-1.5 mt-0.5 text-[10px] text-slate-500 flex-wrap">
+                    <span
+                      className={`px-1 rounded font-bold ${
+                        g.fornecedor === 'MADRESSENZA'
+                          ? 'bg-amber-50 text-amber-800'
+                          : 'bg-blue-50 text-blue-700'
+                      }`}
+                    >
+                      {g.fornecedor}
                     </span>
-                    <span className="text-[9px] text-slate-400 font-medium">Sugestão</span>
+                    <span className="bg-slate-100 px-1 rounded font-mono">{g.sku}</span>
+                    <span>Linha: {g.productLine}</span>
+                    {g.items.length > 1 && (
+                      <span className="bg-purple-50 text-purple-700 px-1.5 rounded font-bold">
+                        Grade: {g.items.length} opções
+                      </span>
+                    )}
+                    {g.hasOpcional && (
+                      <span className="bg-emerald-50 text-emerald-700 px-1.5 rounded font-bold">
+                        + Opcional
+                      </span>
+                    )}
                   </div>
-                </button>
-              )
-            })
+                </div>
+                <div className="text-right shrink-0">
+                  <span className="text-xs font-black text-indigo-700 block tabular-nums">
+                    {g.items.length > 1 && g.minPrice !== g.maxPrice
+                      ? `a partir de ${formatarMoeda(g.minPrice)}`
+                      : formatarMoeda(g.minPrice)}
+                  </span>
+                  <span className="text-[9px] text-slate-400 font-medium">Sugestão Tabela</span>
+                </div>
+              </button>
+            ))
           ) : (
             <div className="px-4 py-3 text-center text-xs text-slate-400 font-medium">
-              Nenhum produto encontrado com este termo.
+              Nenhum produto encontrado nesta tabela com este termo.
             </div>
           )}
         </div>
@@ -252,15 +317,24 @@ function ProdutoSearchInput({
 // ─────────────────────────────────────────────────────────────────────────────
 // COMPONENTE PRINCIPAL
 // ─────────────────────────────────────────────────────────────────────────────
-export function V2PedidoVendasPage() {
+export interface V2PedidoVendasPageProps {
+  modo?: 'propostas' | 'pedidos'
+}
+
+export function V2PedidoVendasPage({ modo = 'propostas' }: V2PedidoVendasPageProps) {
   const dataHoje = hoje()
+  const navigate = useNavigate()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const isModoPropostas = modo === 'propostas'
 
   // State: View Mode ('lista' | 'formulario')
   const [viewMode, setViewMode] = useState<'lista' | 'formulario'>('lista')
 
   // State: Filter and Search
   const [busca, setBusca] = useState('')
-  const [filtroStatus, setFiltroStatus] = useState<'todos' | StatusVenda>('todos')
+  const [filtroStatus, setFiltroStatus] = useState<'todos' | StatusVenda>(
+    isModoPropostas ? 'proposta' : 'todos'
+  )
   const [filtroAno, setFiltroAno] = useState<number>(() => Number(dataHoje.slice(0, 4)) || 2026)
   const [filtroMesNum, setFiltroMesNum] = useState<string>(() => dataHoje.slice(5, 7) || '10')
 
@@ -272,14 +346,17 @@ export function V2PedidoVendasPage() {
   const [clientes, setClientes] = useState<BemAvivClient[]>([])
   const [loading, setLoading] = useState(true)
 
-  // State: Comparison Modal (até 5 pedidos do mesmo cliente)
+  // State: Comparison Modal (orçamentos internos da proposta OU até 5 propostas do mesmo cliente)
   const [isCompareModalOpen, setIsCompareModalOpen] = useState(false)
   const [selectedPropostaIds, setSelectedPropostaIds] = useState<string[]>([])
   const [compareAId, setCompareAId] = useState<string | null>(null)
   const [compareBId, setCompareBId] = useState<string | null>(null)
+  const [comparePropostaAlvo, setComparePropostaAlvo] = useState<PedidoVenda | null>(null)
+  const [compareOrcamentosPreview, setCompareOrcamentosPreview] = useState<OrcamentoProposta[] | undefined>(undefined)
 
-  // State: Drawer de Detalhes / Visualização / Ações (ao estilo da V2)
+  // State: Drawer de Detalhes / Visualização / Ações
   const [visualizandoPedido, setVisualizandoPedido] = useState<PedidoVenda | null>(null)
+  const [drawerOrcIdx, setDrawerOrcIdx] = useState<number>(0)
 
   // Contexto da Empresa
   const { activeCompanyId } = useCompany()
@@ -308,6 +385,7 @@ export function V2PedidoVendasPage() {
   const [formContaEntradaTag, setFormContaEntradaTag] = useState('')
   const [formObservacao, setFormObservacao] = useState('')
   const [formItens, setFormItens] = useState<PedidoVendaItem[]>([])
+  const [expandedGradeIdx, setExpandedGradeIdx] = useState<number | null>(null)
 
   // State: parcelas para simulação sem desconto (padrão 1)
   const [formParcelasSemDesconto, setFormParcelasSemDesconto] = useState(1)
@@ -316,6 +394,12 @@ export function V2PedidoVendasPage() {
   const [formDesconto5xPercentual, setFormDesconto5xPercentual] = useState<number>(5)
   const [formDescontoVistaPercentual, setFormDescontoVistaPercentual] = useState<number>(10)
   const [formCondicaoSelecionada, setFormCondicaoSelecionada] = useState<'sem_desconto' | 'ate_5x' | 'a_vista'>('sem_desconto')
+
+  // State: Múltiplos orçamentos dentro da mesma Proposta
+  const [formOrcamentos, setFormOrcamentos] = useState<OrcamentoProposta[]>([])
+  const [activeOrcIdx, setActiveOrcIdx] = useState<number>(0)
+  const [formOrcamentoNome, setFormOrcamentoNome] = useState<string>('Orçamento 1')
+  const [formOrcamentoId, setFormOrcamentoId] = useState<string>(() => crypto.randomUUID())
 
   // State: Autocomplete Cliente
   const [clienteBuscaTexto, setClienteBuscaTexto] = useState('')
@@ -379,6 +463,15 @@ export function V2PedidoVendasPage() {
     void loadData()
   }, [])
 
+  // Resetar estado ao alternar entre o menu Propostas e o menu Pedidos de Venda
+  useEffect(() => {
+    setViewMode('lista')
+    setVisualizandoPedido(null)
+    setDrawerOrcIdx(0)
+    setSelectedPropostaIds([])
+    setFiltroStatus(isModoPropostas ? 'proposta' : 'todos')
+  }, [isModoPropostas])
+
   // Fechar dropdown de cliente ao clicar fora
   useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
@@ -393,16 +486,23 @@ export function V2PedidoVendasPage() {
     return () => document.removeEventListener('mousedown', handleClickOutside)
   }, [])
 
-  // Tabela de Preço Ativa no formulário
+  // Tabela de Preço Ativa no formulário + produtos agrupados vinculados a ela
   const tabelaPrecoAtiva = useMemo(() => {
-    if (!formTabelaPrecoNome) return null
-    return (
-      tabelasPreco.find((t) => t.name === formTabelaPrecoNome) ||
-      tabelasPreco.find((t) => t.is_default) ||
-      tabelasPreco[0] ||
-      null
-    )
+    if (tabelasPreco.length === 0) return null
+    if (!formTabelaPrecoNome) {
+      return (
+        tabelasPreco.find((t) => t.is_default && t.active) ||
+        tabelasPreco.find((t) => t.is_default) ||
+        tabelasPreco[0] ||
+        null
+      )
+    }
+    return tabelasPreco.find((t) => t.name === formTabelaPrecoNome) || null
   }, [tabelasPreco, formTabelaPrecoNome])
+
+  const groupedTableProducts = useMemo(() => {
+    return groupPriceTableItemsByProduct(tabelaPrecoAtiva?.items || [])
+  }, [tabelaPrecoAtiva])
 
   // Filtro de clientes para autocomplete
   const clientesFiltrados = useMemo(() => {
@@ -418,10 +518,25 @@ export function V2PedidoVendasPage() {
       .slice(0, 10)
   }, [clientes, clienteBuscaTexto])
 
-  // Filter and Search logic para a lista de vendas
-  const pedidosFiltrados = useMemo(() => {
+  // Separação por módulo: Propostas vs Pedidos de Venda
+  const pedidosDoModo = useMemo(() => {
     return pedidos.filter((p) => {
-      // Ao selecionar 'todos', não pode mostrar os pedidos cancelados
+      if (isModoPropostas) {
+        return p.status === 'proposta' || (p.status === 'cancelado' && p.origem_cancelamento === 'proposta')
+      }
+      // Pedidos de venda: apenas pedidos confirmados (aprovado, faturado, entregue) ou pedidos cancelados
+      return (
+        p.status === 'aprovado' ||
+        p.status === 'faturado' ||
+        p.status === 'entregue' ||
+        (p.status === 'cancelado' && p.origem_cancelamento !== 'proposta')
+      )
+    })
+  }, [pedidos, isModoPropostas])
+
+  // Filter and Search logic para a lista
+  const pedidosFiltrados = useMemo(() => {
+    return pedidosDoModo.filter((p) => {
       if (filtroStatus === 'todos') {
         if (p.status === 'cancelado') return false
       } else if (p.status !== filtroStatus) {
@@ -447,7 +562,7 @@ export function V2PedidoVendasPage() {
 
       return true
     })
-  }, [pedidos, filtroStatus, filtroAno, filtroMesNum, busca])
+  }, [pedidosDoModo, filtroStatus, filtroAno, filtroMesNum, busca])
 
   // Contagem para as abas
   const contagemAbas = useMemo(() => {
@@ -459,13 +574,12 @@ export function V2PedidoVendasPage() {
       entregue: 0,
       cancelado: 0,
     }
-    for (const p of pedidos) {
+    for (const p of pedidosDoModo) {
       if (p.dataEmissao) {
         const anoPed = p.dataEmissao.slice(0, 4)
         const mesPed = p.dataEmissao.slice(5, 7)
         if (Number(anoPed) !== filtroAno || mesPed !== filtroMesNum) continue
       }
-      // 'todos' não inclui pedidos cancelados
       if (p.status !== 'cancelado') {
         counts.todos = (counts.todos || 0) + 1
       }
@@ -474,15 +588,21 @@ export function V2PedidoVendasPage() {
       }
     }
     return counts
-  }, [pedidos, filtroAno, filtroMesNum])
+  }, [pedidosDoModo, filtroAno, filtroMesNum])
 
   // Métricas de Indicadores (KPIs)
   const kpis = useMemo(() => {
     let orcadoValor = 0
     let orcadoCount = 0
+    let totalOrcamentosCount = 0
+    let confirmadasValor = 0
+    let confirmadasCount = 0
+    let canceladasPropostaCount = 0
     let aprovadoValor = 0
     let aprovadoCount = 0
     let faturadoValor = 0
+    let faturadoCount = 0
+    let entregueValor = 0
     let entregueCount = 0
 
     for (const p of pedidos) {
@@ -494,29 +614,47 @@ export function V2PedidoVendasPage() {
       if (p.status === 'proposta') {
         orcadoValor += p.total
         orcadoCount++
+        totalOrcamentosCount += getOrcamentosDaProposta(p).length
       } else if (p.status === 'aprovado') {
         aprovadoValor += p.total
         aprovadoCount++
+        confirmadasValor += p.total
+        confirmadasCount++
       } else if (p.status === 'faturado') {
         faturadoValor += p.total
+        faturadoCount++
+        confirmadasValor += p.total
+        confirmadasCount++
       } else if (p.status === 'entregue') {
-        faturadoValor += p.total
+        entregueValor += p.total
         entregueCount++
+        confirmadasValor += p.total
+        confirmadasCount++
+      } else if (p.status === 'cancelado' && p.origem_cancelamento === 'proposta') {
+        canceladasPropostaCount++
       }
     }
 
     return {
       orcadoValor,
       orcadoCount,
+      totalOrcamentosCount,
+      confirmadasValor,
+      confirmadasCount,
+      canceladasPropostaCount,
       aprovadoValor,
       aprovadoCount,
       faturadoValor,
+      faturadoCount,
+      entregueValor,
       entregueCount,
+      totalPedidosValor: aprovadoValor + faturadoValor + entregueValor,
+      totalPedidosCount: aprovadoCount + faturadoCount + entregueCount,
     }
   }, [pedidos, filtroAno, filtroMesNum])
 
   // ──────────────────────────────────────────────────────────────────────────
-  // COMPARAÇÃO: SELECIONAR ATÉ 5 ORÇAMENTOS DO MESMO CLIENTE (REQUISITO NOVO)
+  // COMPARAÇÃO: SELECIONAR ATÉ 5 PROPOSTAS DO MESMO CLIENTE OU ORÇAMENTOS INTERNOS
   // ──────────────────────────────────────────────────────────────────────────
   const handleToggleSelectProposta = (id: string, e?: React.MouseEvent) => {
     if (e) e.stopPropagation()
@@ -528,7 +666,6 @@ export function V2PedidoVendasPage() {
         return prev.filter((item) => item !== id)
       }
 
-      // Se já houver propostas selecionadas, verificar se é do mesmo cliente
       if (prev.length > 0) {
         const primeiroSelecionado = pedidos.find((p) => p.id === prev[0])
         const mesmoCliente =
@@ -539,13 +676,13 @@ export function V2PedidoVendasPage() {
 
         if (!mesmoCliente) {
           alert(
-            `Você pode selecionar até 5 orçamentos do mesmo cliente para comparar.\n\nCliente selecionado: ${primeiroSelecionado?.cliente_nome}\nTentativa: ${ped.cliente_nome}`
+            `Você pode selecionar até 5 propostas do mesmo cliente para comparar.\n\nCliente selecionado: ${primeiroSelecionado?.cliente_nome}\nTentativa: ${ped.cliente_nome}`
           )
           return prev
         }
 
         if (prev.length >= 5) {
-          alert('Limite máximo de 5 orçamentos para comparação atingido.')
+          alert('Limite máximo de 5 propostas para comparação atingido.')
           return prev
         }
       }
@@ -554,8 +691,10 @@ export function V2PedidoVendasPage() {
     })
   }
 
-  // Abrir modal de comparação
+  // Abrir modal de comparação entre propostas selecionadas na lista
   const handleOpenComparar = (idA?: string, idB?: string) => {
+    setComparePropostaAlvo(null)
+    setCompareOrcamentosPreview(undefined)
     if (idA) {
       setCompareAId(idA)
       setCompareBId(idB || (selectedPropostaIds.find((id) => id !== idA) ?? null))
@@ -572,6 +711,14 @@ export function V2PedidoVendasPage() {
     setIsCompareModalOpen(true)
   }
 
+  // Abrir modal de comparação dos orçamentos internos de uma Proposta específica
+  const handleOpenCompararProposta = (proposta: PedidoVenda, e?: React.MouseEvent) => {
+    if (e) e.stopPropagation()
+    setCompareOrcamentosPreview(undefined)
+    setComparePropostaAlvo(proposta)
+    setIsCompareModalOpen(true)
+  }
+
   // Helper para buscar preços da tabela de preços
   const getPrecosDoProduto = (prodId: string, tabelaNome?: string) => {
     const nomeTbl = tabelaNome || formTabelaPrecoNome
@@ -583,7 +730,12 @@ export function V2PedidoVendasPage() {
     }
 
     const itemTbl = tbl?.items?.find(
-      (it) => it.product_id === prod.id || it.sku === prod.code_sku || it.product_name.toLowerCase() === prod.name.toLowerCase()
+      (it) =>
+        it.product_id === prod.id ||
+        (prod.code_sku && it.sku && it.sku === prod.code_sku) ||
+        (it.product_name.toLowerCase() === prod.name.toLowerCase() &&
+          (it.grade || '') === (prod.grade || '') &&
+          (it.product_line || '') === (prod.product_line || ''))
     )
 
     if (itemTbl) {
@@ -600,19 +752,177 @@ export function V2PedidoVendasPage() {
     }
   }
 
-  // Iniciar formulário de novo pedido / proposta
-  const handleNovoPedido = () => {
-    setPedidoEdicao(null)
-    setFormCanal('distribuicao')
+  const getEmptyItem = (): PedidoVendaItem => ({
+    produto_id: '',
+    produto_nome: '',
+    quantidade: 0,
+    preco_tabela: 0,
+    preco_unitario: 0,
+    preco_fabrica: 0,
+    preco_venda_minimo: 0,
+    desconto_percentual: 0,
+    total: 0,
+  })
 
-    // Tabela marcada como padrão
+  const getNomeTabelaPadrao = () => {
     const tabelaPadrao =
       tabelasPreco.find((t) => t.is_default && t.active) ||
       tabelasPreco.find((t) => t.is_default) ||
       tabelasPreco[0]
+    return tabelaPadrao ? tabelaPadrao.name : 'Tabela Padrão Distribuidor'
+  }
 
-    const nomeTabelaPadrao = tabelaPadrao ? tabelaPadrao.name : 'Tabela Padrão Distribuidor'
-    setFormTabelaPrecoNome(nomeTabelaPadrao)
+  const buildOrcamentoFromFormState = (id: string, nome: string): OrcamentoProposta => {
+    const subtotalVal = formItens.reduce((acc, it) => acc + (it.quantidade || 0) * (it.preco_unitario || 0), 0)
+    const desc5x = Math.max(0, Math.min(100, formDesconto5xPercentual))
+    const descVista = Math.max(0, Math.min(100, formDescontoVistaPercentual))
+    const tot5x = Math.round(subtotalVal * (1 - desc5x / 100) * 100) / 100
+    const totVista = Math.round(subtotalVal * (1 - descVista / 100) * 100) / 100
+    const totSemDesc = formItens.reduce((acc, it) => acc + (it.total || 0), 0)
+    const totBase =
+      formCondicaoSelecionada === 'ate_5x'
+        ? tot5x
+        : formCondicaoSelecionada === 'a_vista'
+        ? totVista
+        : totSemDesc
+    const freteVal = Number(formFrete) || 0
+
+    return {
+      id,
+      nome: nome.trim() || 'Orçamento 1',
+      tabela_preco_nome: formTabelaPrecoNome,
+      formaPagamento: formFormaPagamento,
+      numeroParcelas: Math.max(1, Number(formNumeroParcelas) || 1),
+      parcelasSemDesconto: formParcelasSemDesconto,
+      frete: freteVal,
+      observacao: formObservacao.trim() || null,
+      subtotal: subtotalVal,
+      descontoTotal: Math.max(0, subtotalVal - totBase),
+      total: totBase + freteVal,
+      desconto5xPercentual: formDesconto5xPercentual,
+      total5x: tot5x + freteVal,
+      descontoVistaPercentual: formDescontoVistaPercentual,
+      totalVista: totVista + freteVal,
+      condicaoSelecionada: formCondicaoSelecionada,
+      itens: formItens,
+    }
+  }
+
+  const loadOrcamentoIntoForm = (orc: OrcamentoProposta) => {
+    setFormOrcamentoId(orc.id || crypto.randomUUID())
+    setFormOrcamentoNome(orc.nome || 'Orçamento 1')
+    setFormTabelaPrecoNome(orc.tabela_preco_nome || getNomeTabelaPadrao())
+    setFormFormaPagamento(orc.formaPagamento || 'Boleto')
+    setFormNumeroParcelas(Math.max(orc.numeroParcelas || 1, extrairParcelasDaForma(orc.formaPagamento || '')))
+    setFormParcelasSemDesconto(orc.parcelasSemDesconto || 1)
+    setFormFrete(orc.frete || 0)
+    setFormObservacao(orc.observacao || '')
+    setFormDesconto5xPercentual(orc.desconto5xPercentual ?? 5)
+    setFormDescontoVistaPercentual(orc.descontoVistaPercentual ?? 10)
+    setFormCondicaoSelecionada(orc.condicaoSelecionada ?? 'sem_desconto')
+
+    const itensCarregados =
+      orc.itens && orc.itens.length > 0
+        ? orc.itens.map((it) => {
+            const precos = getPrecosDoProduto(it.produto_id, orc.tabela_preco_nome)
+            return {
+              ...it,
+              preco_fabrica: it.preco_fabrica ?? precos.precoFabrica,
+              preco_venda_minimo: it.preco_venda_minimo ?? precos.precoVenda,
+              preco_tabela: it.preco_tabela || precos.precoSugestao,
+            }
+          })
+        : [getEmptyItem()]
+    setFormItens(itensCarregados)
+  }
+
+  const syncActiveOrcamento = (baseList = formOrcamentos, idx = activeOrcIdx): OrcamentoProposta[] => {
+    const snapshot = buildOrcamentoFromFormState(formOrcamentoId, formOrcamentoNome)
+    if (baseList.length === 0) return [snapshot]
+    return baseList.map((o, i) => (i === idx ? snapshot : o))
+  }
+
+  const handleSwitchOrcamento = (targetIdx: number) => {
+    if (targetIdx === activeOrcIdx || targetIdx < 0 || targetIdx >= formOrcamentos.length) return
+    const updated = syncActiveOrcamento()
+    setFormOrcamentos(updated)
+    setActiveOrcIdx(targetIdx)
+    loadOrcamentoIntoForm(updated[targetIdx])
+  }
+
+  const handleAddOrcamento = () => {
+    const updated = syncActiveOrcamento()
+    const novoOrc: OrcamentoProposta = {
+      id: crypto.randomUUID(),
+      nome: `Orçamento ${updated.length + 1}`,
+      tabela_preco_nome: getNomeTabelaPadrao(),
+      formaPagamento: 'Boleto',
+      numeroParcelas: 1,
+      parcelasSemDesconto: 1,
+      frete: 0,
+      observacao: '',
+      subtotal: 0,
+      descontoTotal: 0,
+      total: 0,
+      desconto5xPercentual: 5,
+      total5x: 0,
+      descontoVistaPercentual: 10,
+      totalVista: 0,
+      condicaoSelecionada: 'sem_desconto',
+      itens: [getEmptyItem()],
+    }
+    const next = [...updated, novoOrc]
+    setFormOrcamentos(next)
+    setActiveOrcIdx(next.length - 1)
+    loadOrcamentoIntoForm(novoOrc)
+  }
+
+  const handleDuplicarOrcamentoAtual = () => {
+    const updated = syncActiveOrcamento()
+    const atual = updated[activeOrcIdx]
+    const clone: OrcamentoProposta = {
+      ...atual,
+      id: crypto.randomUUID(),
+      nome: `Orçamento ${updated.length + 1}`,
+      itens: atual.itens.map((it) => ({ ...it })),
+    }
+    const next = [...updated, clone]
+    setFormOrcamentos(next)
+    setActiveOrcIdx(next.length - 1)
+    loadOrcamentoIntoForm(clone)
+  }
+
+  const handleRemoveOrcamento = (idx: number) => {
+    if (formOrcamentos.length <= 1) return
+    const updated = syncActiveOrcamento()
+    const next = updated.filter((_, i) => i !== idx)
+    const nextIdx = Math.min(
+      idx === activeOrcIdx ? Math.max(0, idx - 1) : idx < activeOrcIdx ? activeOrcIdx - 1 : activeOrcIdx,
+      next.length - 1
+    )
+    setFormOrcamentos(next)
+    setActiveOrcIdx(nextIdx)
+    loadOrcamentoIntoForm(next[nextIdx])
+  }
+
+  const handleCompararOrcamentosNoForm = () => {
+    const updated = syncActiveOrcamento()
+    setFormOrcamentos(updated)
+    setComparePropostaAlvo(null)
+    setCompareOrcamentosPreview(updated)
+    setIsCompareModalOpen(true)
+  }
+
+  // Iniciar formulário de nova proposta (sempre cria uma Proposta, tanto em Propostas quanto em Pedidos de Venda)
+  const handleNovoPedido = () => {
+    if (!isModoPropostas) {
+      navigate('/v2/propostas?novo=1')
+      return
+    }
+    setPedidoEdicao(null)
+    setFormCanal('distribuicao')
+
+    const nomeTabelaPadrao = getNomeTabelaPadrao()
 
     // Cliente
     setFormClienteId(undefined)
@@ -621,41 +931,51 @@ export function V2PedidoVendasPage() {
     setFormClienteCidade('')
     setClienteBuscaTexto('')
 
-    // Condições
+    // Datas e conta
     setFormDataEntrega(somarDias(dataHoje, 10))
-    setFormFormaPagamento('Boleto')
-    setFormNumeroParcelas(1)
     setFormDataEmissao(dataHoje)
     setFormNumeroManual('')
     setFormDataVencimento(dataHoje)
-    setFormFrete(0)
     setFormContaEntradaTag(contasBancarias[0]?.nome ? `#${contasBancarias[0].nome}` : '#Inter')
-    setFormObservacao('')
 
-    // Descontos padrão
-    setFormDesconto5xPercentual(5)
-    setFormDescontoVistaPercentual(10)
-    setFormCondicaoSelecionada('sem_desconto')
+    const primeiroOrc: OrcamentoProposta = {
+      id: crypto.randomUUID(),
+      nome: 'Orçamento 1',
+      tabela_preco_nome: nomeTabelaPadrao,
+      formaPagamento: 'Boleto',
+      numeroParcelas: 1,
+      parcelasSemDesconto: 1,
+      frete: 0,
+      observacao: '',
+      subtotal: 0,
+      descontoTotal: 0,
+      total: 0,
+      desconto5xPercentual: 5,
+      total5x: 0,
+      descontoVistaPercentual: 10,
+      totalVista: 0,
+      condicaoSelecionada: 'sem_desconto',
+      itens: [getEmptyItem()],
+    }
 
-    // Item inicial vazio
-    setFormItens([
-      {
-        produto_id: '',
-        produto_nome: '',
-        quantidade: 0,
-        preco_tabela: 0,
-        preco_unitario: 0,
-        preco_fabrica: 0,
-        preco_venda_minimo: 0,
-        desconto_percentual: 0,
-        total: 0,
-      },
-    ])
-
+    setFormOrcamentos([primeiroOrc])
+    setActiveOrcIdx(0)
+    loadOrcamentoIntoForm(primeiroOrc)
     setViewMode('formulario')
   }
 
-  // Iniciar edição de pedido existente
+  const handleNovoPedidoRef = useRef(handleNovoPedido)
+  handleNovoPedidoRef.current = handleNovoPedido
+
+  // Abrir formulário automaticamente quando vier de /v2/propostas?novo=1
+  useEffect(() => {
+    if (isModoPropostas && !loading && searchParams.get('novo') === '1') {
+      handleNovoPedidoRef.current()
+      setSearchParams({}, { replace: true })
+    }
+  }, [isModoPropostas, loading, searchParams, setSearchParams])
+
+  // Iniciar edição de proposta ou pedido existente
   const handleEditarPedido = (pedido: PedidoVenda) => {
     setPedidoEdicao(pedido)
     setFormCanal(pedido.canal)
@@ -664,92 +984,92 @@ export function V2PedidoVendasPage() {
     setClienteBuscaTexto(pedido.cliente_nome)
     setFormClienteDocumento(pedido.cliente_documento || '')
     setFormClienteCidade(pedido.cliente_cidade || '')
-    setFormTabelaPrecoNome(pedido.tabela_preco_nome || tabelasPreco[0]?.name || '')
     setFormDataEntrega(pedido.dataPrevistaEntrega || somarDias(dataHoje, 10))
-    setFormFormaPagamento(pedido.formaPagamento)
-    setFormNumeroParcelas(Math.max(pedido.numeroParcelas || 1, extrairParcelasDaForma(pedido.formaPagamento || '')))
     setFormDataEmissao(pedido.dataEmissao || dataHoje)
     setFormNumeroManual(pedido.numero || '')
     setFormDataVencimento(pedido.dataVencimento || pedido.dataEmissao || dataHoje)
-    setFormFrete(pedido.frete || 0)
     setFormContaEntradaTag(pedido.contaEntradaTag || '')
-    setFormObservacao(pedido.observacao || '')
 
-    setFormDesconto5xPercentual(pedido.desconto5xPercentual ?? 5)
-    setFormDescontoVistaPercentual(pedido.descontoVistaPercentual ?? 10)
-    setFormCondicaoSelecionada(pedido.condicaoSelecionada ?? 'sem_desconto')
+    const orcs = getOrcamentosDaProposta(pedido)
+    setFormOrcamentos(orcs)
+    setActiveOrcIdx(0)
+    loadOrcamentoIntoForm(orcs[0])
 
-    const itensCarregados =
-      pedido.itens.length > 0
-        ? pedido.itens.map((it) => {
-            const precos = getPrecosDoProduto(it.produto_id, pedido.tabela_preco_nome)
-            return {
-              ...it,
-              preco_fabrica: it.preco_fabrica ?? precos.precoFabrica,
-              preco_venda_minimo: it.preco_venda_minimo ?? precos.precoVenda,
-              preco_tabela: it.preco_tabela || precos.precoSugestao,
-            }
-          })
-        : [
-            {
-              produto_id: '',
-              produto_nome: '',
-              quantidade: 0,
-              preco_tabela: 0,
-              preco_unitario: 0,
-              preco_fabrica: 0,
-              preco_venda_minimo: 0,
-              desconto_percentual: 0,
-              total: 0,
-            },
-          ]
-
-    setFormItens(itensCarregados)
     setVisualizandoPedido(null)
     setViewMode('formulario')
   }
 
   // ──────────────────────────────────────────────────────────────────────────
-  // AÇÃO DUPLICAR PEDIDO / PROPOSTA (REQUISITO IMAGEM 03)
+  // AÇÃO DUPLICAR COMO NOVA PROPOSTA
   // ──────────────────────────────────────────────────────────────────────────
   const handleDuplicarPedido = (original: PedidoVenda) => {
-    setPedidoEdicao(null) // Cria como novo pedido
+    setPedidoEdicao(null) // Cria como nova proposta
     setFormCanal(original.canal)
     setFormClienteId(original.cliente_id)
     setFormClienteNome(original.cliente_nome)
     setClienteBuscaTexto(original.cliente_nome)
     setFormClienteDocumento(original.cliente_documento || '')
     setFormClienteCidade(original.cliente_cidade || '')
-    setFormTabelaPrecoNome(original.tabela_preco_nome || tabelasPreco[0]?.name || '')
     setFormDataEntrega(somarDias(dataHoje, 10))
-    setFormFormaPagamento(original.formaPagamento)
-    setFormNumeroParcelas(Math.max(original.numeroParcelas || 1, extrairParcelasDaForma(original.formaPagamento || '')))
     setFormDataEmissao(dataHoje)
     setFormNumeroManual('')
     setFormDataVencimento(dataHoje)
-    setFormFrete(original.frete || 0)
     setFormContaEntradaTag(original.contaEntradaTag || '')
-    setFormObservacao(
-      original.observacao
-        ? `[Cópia do orçamento ${formatarNumeroVendaExibicao(original.numero)}] ${original.observacao}`
-        : `[Cópia do orçamento ${formatarNumeroVendaExibicao(original.numero)}]`
-    )
-    setFormDesconto5xPercentual(original.desconto5xPercentual ?? 5)
-    setFormDescontoVistaPercentual(original.descontoVistaPercentual ?? 10)
-    setFormCondicaoSelecionada(original.condicaoSelecionada ?? 'sem_desconto')
-    setFormItens(original.itens.map((it) => ({ ...it })))
+
+    const orcsOriginais = getOrcamentosDaProposta(original).map((orc, idx) => ({
+      ...orc,
+      id: crypto.randomUUID(),
+      nome: orc.nome || `Orçamento ${idx + 1}`,
+      observacao:
+        idx === 0
+          ? orc.observacao
+            ? `[Cópia de ${formatarNumeroVendaExibicao(original.numero)}] ${orc.observacao}`
+            : `[Cópia de ${formatarNumeroVendaExibicao(original.numero)}]`
+          : orc.observacao || '',
+      itens: (orc.itens || []).map((it) => ({ ...it })),
+    }))
+
+    setFormOrcamentos(orcsOriginais)
+    setActiveOrcIdx(0)
+    loadOrcamentoIntoForm(orcsOriginais[0])
 
     setVisualizandoPedido(null)
     setViewMode('formulario')
   }
 
-  // Ações de fluxo de status
+  // Confirmar um orçamento específico de uma Proposta (envia para Pedidos de Venda)
+  const handleConfirmarOrcamentoDaProposta = async (propostaId: string, orcamentoId: string) => {
+    const proposta = pedidos.find((p) => p.id === propostaId)
+    if (!proposta) return
+    const orcs = getOrcamentosDaProposta(proposta)
+    const orc = orcs.find((o) => o.id === orcamentoId) || orcs[0]
+    const numFormatado = formatarNumeroVendaExibicao(proposta.numero)
+
+    const confirmMsg =
+      orcs.length > 1 && orc
+        ? `Deseja confirmar "${orc.nome}" (${formatarMoeda(orc.total)}) da proposta ${numFormatado}?\n\nA proposta será convertida em um Pedido de Venda oficial no menu Pedidos de Venda.`
+        : `Deseja confirmar a proposta ${numFormatado} (${formatarMoeda(proposta.total)}) e enviá-la para Pedidos de Venda?`
+
+    if (!confirm(confirmMsg)) return
+
+    const res = await aprovarPedidoVenda(propostaId, orc?.id)
+    if (res.ok) {
+      await loadData()
+      setIsCompareModalOpen(false)
+      setComparePropostaAlvo(null)
+      setVisualizandoPedido(null)
+    } else {
+      alert(res.erro)
+    }
+  }
+
+  // Ações de fluxo de status (compatível com comparação entre propostas distintas)
   const handleAprovar = async (id: string, cancelIds?: string[]) => {
     const pedidoAprovado = pedidos.find((p) => p.id === id)
     const numFormatado = pedidoAprovado ? formatarNumeroVendaExibicao(pedidoAprovado.numero) : ''
 
     const temOutros = cancelIds && cancelIds.length > 0
-    let confirmMsg = 'Deseja aprovar esta proposta e torná-la um Pedido de Venda oficial?'
+    let confirmMsg = `Deseja confirmar a proposta ${numFormatado} e enviá-la para Pedidos de Venda?`
 
     if (temOutros) {
       const outrosNumeros = cancelIds
@@ -759,7 +1079,7 @@ export function V2PedidoVendasPage() {
         })
         .join(', ')
 
-      confirmMsg = `Deseja aprovar o orçamento ${numFormatado}?\n\nOs demais orçamentos comparados (${outrosNumeros}) serão automaticamente cancelados e arquivados para consulta na guia "Cancelados".`
+      confirmMsg = `Deseja confirmar a proposta ${numFormatado}?\n\nAs demais propostas comparadas (${outrosNumeros}) serão automaticamente canceladas e arquivadas para consulta na guia "Canceladas".`
     }
 
     if (!confirm(confirmMsg)) return
@@ -778,9 +1098,7 @@ export function V2PedidoVendasPage() {
 
       await loadData()
       setIsCompareModalOpen(false)
-      if (visualizandoPedido && visualizandoPedido.id === id) {
-        setVisualizandoPedido((prev) => (prev ? { ...prev, status: 'aprovado' } : null))
-      }
+      setVisualizandoPedido(null)
     } else {
       alert(res.erro)
     }
@@ -965,26 +1283,28 @@ export function V2PedidoVendasPage() {
   }
 
   const handleCancelar = async (id: string) => {
-    if (!confirm('Deseja cancelar esta proposta / venda?')) return
+    const msg = isModoPropostas
+      ? 'Deseja cancelar esta proposta?'
+      : 'Deseja cancelar este pedido de venda?'
+    if (!confirm(msg)) return
     const res = await cancelarPedidoVenda(id)
     if (res.ok) {
       await loadData()
-      if (visualizandoPedido && visualizandoPedido.id === id) {
-        setVisualizandoPedido((prev) => (prev ? { ...prev, status: 'cancelado' } : null))
-      }
+      setVisualizandoPedido(null)
     } else {
       alert(res.erro)
     }
   }
 
   const handleReabrir = async (id: string) => {
-    if (!confirm('Deseja reabrir esta venda para o status Proposta?')) return
+    const msg = isModoPropostas
+      ? 'Deseja reabrir esta proposta para negociação?'
+      : 'Deseja reabrir este pedido como Proposta? Ele voltará para o menu Propostas.'
+    if (!confirm(msg)) return
     const res = await voltarPedidoVendaStatus(id, 'proposta')
     if (res.ok) {
       await loadData()
-      if (visualizandoPedido && visualizandoPedido.id === id) {
-        setVisualizandoPedido((prev) => (prev ? { ...prev, status: 'proposta' } : null))
-      }
+      setVisualizandoPedido(null)
     } else {
       alert(res.erro)
     }
@@ -1072,12 +1392,67 @@ export function V2PedidoVendasPage() {
     }
   }
 
-  // Manipulação de Itens no Formulário
+  // Manipulação de Itens no Formulário (sempre vinculados à tabela selecionada)
+  const applyTableItemToProposalItem = (
+    current: PedidoVendaItem,
+    tblItem: V2PriceTableItem,
+    opcionalSelected: boolean,
+    resetDiscount: boolean = false
+  ): PedidoVendaItem => {
+    const opcNome = tblItem.opcional || null
+    const opcSug =
+      Number(tblItem.sugestao_vendas_opcional) || Number(tblItem.valor_venda_opcional) || 0
+    const opcFab = Number(tblItem.valor_fabrica_opcional) || 0
+    const opcMin = Number(tblItem.valor_venda_opcional) || 0
+    const useOpc = Boolean(opcionalSelected && opcNome && opcSug > 0)
+
+    const baseFab = Number(tblItem.tabela_fabrica) || 0
+    const baseMin = Number(tblItem.tabela_vendas_sul) || 0
+    const baseSug = Number(tblItem.sugestao_vendas) || baseMin || 0
+
+    const precoFabrica = baseFab + (useOpc ? opcFab : 0)
+    const precoVendaMin = baseMin + (useOpc ? opcMin : 0)
+    const precoTabela = baseSug + (useOpc ? opcSug : 0)
+
+    const desc = resetDiscount ? 0 : current.desconto_percentual || 0
+    const qtd = current.quantidade > 0 ? current.quantidade : 1
+    const precoUnit = precoTabela
+    const total = Math.max(0, qtd * precoUnit * (1 - desc / 100))
+
+    const gradeLabel = formatGradeVariacaoLabel(tblItem.grade, tblItem.variacao)
+    const baseDisplayName = gradeLabel
+      ? `${tblItem.product_name} — ${gradeLabel}`
+      : tblItem.product_name
+    const displayName = useOpc && opcNome ? `${baseDisplayName} + ${opcNome}` : baseDisplayName
+
+    return {
+      ...current,
+      produto_id: tblItem.product_id,
+      variation_id: tblItem.variation_id || null,
+      produto_nome: displayName,
+      grade: tblItem.grade || null,
+      variacao: tblItem.variacao || null,
+      opcional_nome: opcNome,
+      opcional_selecionado: useOpc,
+      opcional_valor: useOpc ? opcSug : 0,
+      opcional_fabrica: useOpc ? opcFab : 0,
+      opcional_venda_minimo: useOpc ? opcMin : 0,
+      quantidade: qtd,
+      preco_tabela: precoTabela,
+      preco_unitario: precoUnit,
+      preco_fabrica: precoFabrica,
+      preco_venda_minimo: precoVendaMin,
+      desconto_percentual: desc,
+      total: Math.round(total * 100) / 100,
+    }
+  }
+
   const handleAddItem = () => {
     setFormItens((prev) => [
       ...prev,
       {
         produto_id: '',
+        variation_id: null,
         produto_nome: '',
         quantidade: 0,
         preco_tabela: 0,
@@ -1093,42 +1468,75 @@ export function V2PedidoVendasPage() {
   const handleRemoveItem = (index: number) => {
     if (formItens.length === 1) return
     setFormItens((prev) => prev.filter((_, idx) => idx !== index))
+    if (expandedGradeIdx === index) setExpandedGradeIdx(null)
   }
 
-  const handleSelectProduct = (index: number, produtoId: string) => {
-    const prod = produtosDisponiveis.find((p) => p.id === produtoId)
-    if (!prod) return
+  const handleSelectProductGroup = (index: number, group: GroupedTableProduct) => {
+    const firstTblItem = group.items[0]
+    if (!firstTblItem) return
 
-    const { precoFabrica, precoVenda, precoSugestao } = getPrecosDoProduto(produtoId, formTabelaPrecoNome)
+    setFormItens((prev) =>
+      prev.map((it, idx) =>
+        idx === index ? applyTableItemToProposalItem(it, firstTblItem, false, true) : it
+      )
+    )
 
+    const needsConfigurator =
+      group.items.length > 1 ||
+      group.hasOpcional ||
+      Boolean(firstTblItem.grade) ||
+      Boolean(firstTblItem.variacao)
+    setExpandedGradeIdx(needsConfigurator ? index : null)
+  }
+
+  const handleSelectGradeForItem = (index: number, tblItem: V2PriceTableItem) => {
     setFormItens((prev) =>
       prev.map((it, idx) => {
         if (idx !== index) return it
-        const precoUnit = precoSugestao || precoVenda || prod.sale_price || 0
-        const qtd = it.quantidade || 0
-        const total = precoUnit * qtd
+        return applyTableItemToProposalItem(it, tblItem, Boolean(it.opcional_selecionado), false)
+      })
+    )
+  }
 
-        return {
-          ...it,
-          produto_id: produtoId,
-          produto_nome: prod.name,
-          preco_tabela: precoSugestao,
-          preco_unitario: precoUnit, // Preço Unit. = sugestão de vendas
-          preco_fabrica: precoFabrica,
-          preco_venda_minimo: precoVenda,
-          desconto_percentual: 0,
-          total: Math.round(total * 100) / 100,
-        }
+  const handleToggleOpcionalForItem = (
+    index: number,
+    tblItem: V2PriceTableItem,
+    checked: boolean
+  ) => {
+    setFormItens((prev) =>
+      prev.map((it, idx) => {
+        if (idx !== index) return it
+        return applyTableItemToProposalItem(it, tblItem, checked, false)
       })
     )
   }
 
   const handleChangeTabelaPreco = (novaTabelaNome: string) => {
     setFormTabelaPrecoNome(novaTabelaNome)
+    const novaTbl = tabelasPreco.find((t) => t.name === novaTabelaNome) || null
     setFormItens((prev) =>
       prev.map((it) => {
         if (!it.produto_id) return it
-        const { precoFabrica, precoVenda, precoSugestao } = getPrecosDoProduto(it.produto_id, novaTabelaNome)
+        const matchedTblItem = novaTbl?.items?.find(
+          (ti) =>
+            (it.variation_id && ti.variation_id === it.variation_id && ti.product_id === it.produto_id) ||
+            (ti.product_id === it.produto_id &&
+              (ti.grade || '') === (it.grade || '') &&
+              (ti.variacao || '') === (it.variacao || '')) ||
+            ti.product_id === it.produto_id
+        )
+        if (matchedTblItem) {
+          return applyTableItemToProposalItem(
+            it,
+            matchedTblItem,
+            Boolean(it.opcional_selecionado),
+            false
+          )
+        }
+        const { precoFabrica, precoVenda, precoSugestao } = getPrecosDoProduto(
+          it.produto_id,
+          novaTabelaNome
+        )
         const precoUnit = precoSugestao || precoVenda || it.preco_unitario
         const qtd = it.quantidade || 0
         const desc = it.desconto_percentual || 0
@@ -1172,7 +1580,6 @@ export function V2PedidoVendasPage() {
     return formItens.reduce((acc, it) => acc + (it.quantidade || 0) * (it.preco_unitario || 0), 0)
   }, [formItens])
 
-  const formSubtotal = subtotalForm
   const totalSemDesconto = subtotalForm
 
   const totalAte5x = useMemo(() => {
@@ -1194,25 +1601,43 @@ export function V2PedidoVendasPage() {
   const formTotalComFrete = totalForm + formFrete
   const descontoTotalForm = Math.max(0, subtotalForm - totalForm)
 
-  // Salvar Formulário: gera número no formato #YYYYMMSEQ (Ex: #202610001)
-  const handleSalvarVenda = async (statusFinal: StatusVenda) => {
+  // Salvar Formulário:
+  // - Inclusão (novo) ou edição de Proposta: salva sempre como 'proposta' com todos os orçamentos
+  // - Edição de Pedido já confirmado: preserva o status atual do pedido
+  const handleSalvarVenda = async (statusOverride?: StatusVenda) => {
     if (!formClienteNome.trim()) {
       alert('Por favor, informe ou selecione o cliente.')
       return
     }
 
-    const temItemSemQtd = formItens.some((it) => it.produto_id && (!it.quantidade || Number(it.quantidade) <= 0))
-    if (temItemSemQtd) {
-      alert('Por favor, informe a quantidade de todos os produtos selecionados antes de salvar.')
-      return
+    const isEditingConfirmedOrder = Boolean(pedidoEdicao && pedidoEdicao.status !== 'proposta')
+    const statusFinal: StatusVenda = statusOverride || (isEditingConfirmedOrder ? pedidoEdicao!.status : 'proposta')
+
+    const orcsAtualizados = syncActiveOrcamento().map((orc, idx) => ({
+      ...orc,
+      nome: orc.nome?.trim() || `Orçamento ${idx + 1}`,
+      itens: (orc.itens || []).filter((it) => it.produto_id && it.produto_nome && Number(it.quantidade) > 0),
+    }))
+
+    // Validar que nenhum orçamento tem produto selecionado com quantidade <= 0
+    const rawOrcs = syncActiveOrcamento()
+    for (let i = 0; i < rawOrcs.length; i++) {
+      const o = rawOrcs[i]
+      const temItemSemQtd = (o.itens || []).some(
+        (it) => it.produto_id && (!it.quantidade || Number(it.quantidade) <= 0)
+      )
+      if (temItemSemQtd) {
+        alert(`No "${o.nome || `Orçamento ${i + 1}`}", informe a quantidade de todos os produtos selecionados antes de salvar.`)
+        return
+      }
+      const validos = (o.itens || []).filter((it) => it.produto_id && it.produto_nome && Number(it.quantidade) > 0)
+      if (validos.length === 0) {
+        alert(`Adicione pelo menos um produto com quantidade preenchida em "${o.nome || `Orçamento ${i + 1}`}".`)
+        return
+      }
     }
 
-    const itensValidos = formItens.filter((it) => it.produto_id && it.produto_nome && Number(it.quantidade) > 0)
-    if (itensValidos.length === 0) {
-      alert('Adicione pelo menos um produto com quantidade preenchida à proposta.')
-      return
-    }
-
+    const orcPrincipal = orcsAtualizados[0]
     const numeroGerado = formNumeroManual.trim()
       ? (formNumeroManual.trim().startsWith('#') ? formNumeroManual.trim() : `#${formNumeroManual.trim()}`)
       : (pedidoEdicao ? pedidoEdicao.numero : gerarNumeroVenda(pedidos, formDataEmissao || dataHoje))
@@ -1226,24 +1651,27 @@ export function V2PedidoVendasPage() {
       cliente_nome: formClienteNome.trim(),
       cliente_documento: formClienteDocumento.trim() || undefined,
       cliente_cidade: formClienteCidade.trim() || undefined,
-      tabela_preco_nome: formTabelaPrecoNome,
+      tabela_preco_nome: orcPrincipal.tabela_preco_nome || formTabelaPrecoNome,
       dataEmissao: formDataEmissao,
       dataPrevistaEntrega: formDataEntrega || null,
       dataVencimento: formDataVencimento || null,
-      formaPagamento: formFormaPagamento,
-      numeroParcelas: Math.max(1, Number(formNumeroParcelas) || 1),
+      formaPagamento: orcPrincipal.formaPagamento || formFormaPagamento,
+      numeroParcelas: Math.max(1, Number(orcPrincipal.numeroParcelas) || 1),
       contaEntradaTag: formContaEntradaTag,
-      frete: formFrete,
-      observacao: formObservacao.trim() || null,
-      subtotal: formSubtotal,
-      descontoTotal: descontoTotalForm,
-      total: formTotalComFrete,
-      desconto5xPercentual: formDesconto5xPercentual,
-      total5x: totalAte5x + formFrete,
-      descontoVistaPercentual: formDescontoVistaPercentual,
-      totalVista: totalVista + formFrete,
-      condicaoSelecionada: formCondicaoSelecionada,
-      itens: itensValidos,
+      frete: orcPrincipal.frete ?? formFrete,
+      observacao: orcPrincipal.observacao ?? (formObservacao.trim() || null),
+      subtotal: orcPrincipal.subtotal,
+      descontoTotal: orcPrincipal.descontoTotal,
+      total: orcPrincipal.total,
+      desconto5xPercentual: orcPrincipal.desconto5xPercentual,
+      total5x: orcPrincipal.total5x,
+      descontoVistaPercentual: orcPrincipal.descontoVistaPercentual,
+      totalVista: orcPrincipal.totalVista,
+      condicaoSelecionada: orcPrincipal.condicaoSelecionada,
+      orcamentos: orcsAtualizados,
+      orcamento_aprovado_id: pedidoEdicao?.orcamento_aprovado_id ?? null,
+      origem_cancelamento: pedidoEdicao?.origem_cancelamento ?? null,
+      itens: orcPrincipal.itens,
     }
 
     if (pedidoEdicao) {
@@ -1279,7 +1707,8 @@ export function V2PedidoVendasPage() {
           .update({ last_contact_at: nowIso })
           .eq('id', targetClientId)
 
-        const tipoDesc = statusFinal === 'proposta' ? 'Orçamento / Proposta' : 'Pedido de Venda'
+        const tipoDesc = statusFinal === 'proposta' ? 'Proposta' : 'Pedido de Venda'
+        const qtdOrcsTxt = orcsAtualizados.length > 1 ? ` (${orcsAtualizados.length} orçamentos)` : ''
         await supabase.from('bem_aviv_client_followups').insert({
           user_id: userIdFinal,
           company_id: companyIdFinal,
@@ -1287,8 +1716,8 @@ export function V2PedidoVendasPage() {
           client_id: targetClientId,
           contacted_at: formDataEmissao ? `${formDataEmissao}T12:00:00.000Z` : nowIso,
           channel: statusFinal === 'proposta' ? 'PROPOSTA' : 'VENDA',
-          result: `${tipoDesc} ${numeroGerado} - ${formatarMoeda(formTotalComFrete)} (${statusFinal.toUpperCase()})`,
-          notes: formObservacao.trim() || null,
+          result: `${tipoDesc} ${numeroGerado}${qtdOrcsTxt} - ${formatarMoeda(orcPrincipal.total)} (${statusFinal.toUpperCase()})`,
+          notes: (orcPrincipal.observacao || '').trim() || null,
         })
       }
     } catch (crmErr) {
@@ -1297,6 +1726,9 @@ export function V2PedidoVendasPage() {
 
     await loadData()
     setViewMode('lista')
+    if (statusFinal === 'proposta' && !isModoPropostas) {
+      navigate('/v2/propostas')
+    }
   }
 
   // Status Badge Helper
@@ -1343,9 +1775,12 @@ export function V2PedidoVendasPage() {
   }
 
   // ──────────────────────────────────────────────────────────────────────────
-  // TELA 1: FORMULÁRIO DE NOVO PEDIDO / ORÇAMENTO
+  // TELA 1: FORMULÁRIO DE PROPOSTA (COM MÚLTIPLOS ORÇAMENTOS) / EDIÇÃO
   // ──────────────────────────────────────────────────────────────────────────
   if (viewMode === 'formulario') {
+    const isEditingConfirmedOrder = Boolean(pedidoEdicao && pedidoEdicao.status !== 'proposta')
+    const orcsLivePreview = syncActiveOrcamento()
+
     return (
       <div className="w-full max-w-7xl mx-auto px-3 sm:px-6 py-4 sm:py-8 space-y-6 animate-in fade-in duration-200 font-sans">
         {/* Voltar */}
@@ -1353,9 +1788,9 @@ export function V2PedidoVendasPage() {
           <button
             type="button"
             onClick={() => setViewMode('lista')}
-            className="inline-flex items-center gap-1.5 text-sm font-bold text-sky-700 hover:text-sky-900 transition-colors"
+            className="inline-flex items-center gap-1.5 text-sm font-bold text-sky-700 hover:text-sky-900 transition-colors cursor-pointer"
           >
-            ← Voltar para a lista de vendas
+            ← Voltar para a lista de {isModoPropostas ? 'propostas' : 'pedidos de venda'}
           </button>
         </div>
 
@@ -1363,30 +1798,149 @@ export function V2PedidoVendasPage() {
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
           <div>
             <h1 className="text-2xl sm:text-3xl font-black text-slate-900 tracking-tight">
-              {pedidoEdicao ? `Editar Pedido ${formatarNumeroVendaExibicao(pedidoEdicao.numero)}` : 'Novo Pedido de Venda / Orçamento'}
+              {pedidoEdicao
+                ? isEditingConfirmedOrder
+                  ? `Editar Pedido ${formatarNumeroVendaExibicao(pedidoEdicao.numero)}`
+                  : `Editar Proposta ${formatarNumeroVendaExibicao(pedidoEdicao.numero)}`
+                : 'Nova Proposta Comercial'}
             </h1>
             <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
-              Defina os produtos, condições de pagamento e salve como Proposta Comercial (Orçamento) ou Pedido Aprovado.
+              {isEditingConfirmedOrder
+                ? 'Atualize os dados do pedido de venda confirmado.'
+                : 'Inclua 1 ou mais orçamentos nesta proposta para comparar opções sem poluir a lista. Quando confirmada, ela vai para Pedidos de Venda.'}
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {!isEditingConfirmedOrder && orcsLivePreview.length >= 2 && (
+              <button
+                type="button"
+                onClick={handleCompararOrcamentosNoForm}
+                className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-2.5 text-xs font-bold uppercase tracking-wider text-indigo-700 shadow-xs hover:bg-indigo-100 active:scale-95 transition-all cursor-pointer"
+              >
+                <Scale size={15} />
+                Comparar Orçamentos ({orcsLivePreview.length})
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => handleSalvarVenda('proposta')}
-              className="flex-1 sm:flex-none rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs font-bold uppercase tracking-wider text-amber-800 shadow-xs hover:bg-amber-100 active:scale-95 transition-all text-center cursor-pointer"
+              onClick={() => void handleSalvarVenda()}
+              className="flex-1 sm:flex-none rounded-xl bg-[#0D6BAF] px-5 py-2.5 text-xs font-bold uppercase tracking-wider text-white shadow-xs hover:bg-[#095287] active:scale-95 transition-all text-center cursor-pointer"
             >
-              Salvar como Orçamento (Proposta)
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSalvarVenda('aprovado')}
-              className="flex-1 sm:flex-none rounded-xl bg-slate-900 px-5 py-2.5 text-xs font-bold uppercase tracking-wider text-white shadow-xs hover:bg-slate-800 active:scale-95 transition-all text-center cursor-pointer"
-            >
-              Salvar como Pedido Aprovado
+              {isEditingConfirmedOrder ? 'Salvar Alterações do Pedido' : 'Salvar Proposta'}
             </button>
           </div>
         </div>
+
+        {/* Barra de Múltiplos Orçamentos dentro da Proposta */}
+        {!isEditingConfirmedOrder && (
+          <div className="rounded-2xl border border-indigo-200/80 bg-gradient-to-r from-indigo-50/70 via-white to-sky-50/60 p-4 shadow-xs space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-600 text-white text-xs font-black">
+                  {orcsLivePreview.length}
+                </span>
+                <div>
+                  <h2 className="text-xs sm:text-sm font-extrabold text-slate-900 uppercase tracking-wide">
+                    Orçamentos desta Proposta
+                  </h2>
+                  <p className="text-[11px] text-slate-500">
+                    Adicione quantas opções desejar para o cliente comparar antes de confirmar o pedido.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleAddOrcamento}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-bold text-white shadow-xs hover:bg-indigo-700 active:scale-95 transition cursor-pointer"
+                >
+                  <Plus size={14} /> Novo Orçamento
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDuplicarOrcamentoAtual}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-white px-3 py-2 text-xs font-bold text-indigo-700 hover:bg-indigo-50 active:scale-95 transition cursor-pointer"
+                  title="Criar uma nova opção copiando os itens e condições deste orçamento"
+                >
+                  <Copy size={14} /> Duplicar Opção
+                </button>
+                {orcsLivePreview.length >= 2 && (
+                  <button
+                    type="button"
+                    onClick={handleCompararOrcamentosNoForm}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-100 active:scale-95 transition cursor-pointer"
+                  >
+                    <Scale size={14} /> Comparar ({orcsLivePreview.length})
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Abas dos Orçamentos */}
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              {orcsLivePreview.map((orc, idx) => {
+                const isAtivo = idx === activeOrcIdx
+                const displayTotal = isAtivo ? formTotalComFrete : orc.total
+                const displayNome = isAtivo ? (formOrcamentoNome || `Orçamento ${idx + 1}`) : (orc.nome || `Orçamento ${idx + 1}`)
+                return (
+                  <div
+                    key={orc.id}
+                    className={`group inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold transition-all ${
+                      isAtivo
+                        ? 'border-indigo-600 bg-indigo-600 text-white shadow-sm'
+                        : 'border-slate-200 bg-white text-slate-700 hover:border-indigo-300 hover:bg-indigo-50/50'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleSwitchOrcamento(idx)}
+                      className="flex items-center gap-2 cursor-pointer text-left"
+                    >
+                      <span>{displayNome}</span>
+                      <span
+                        className={`rounded-md px-1.5 py-0.5 text-[10px] font-black tabular-nums ${
+                          isAtivo ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        {formatarMoeda(displayTotal)}
+                      </span>
+                    </button>
+                    {orcsLivePreview.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveOrcamento(idx)}
+                        title={`Remover ${displayNome}`}
+                        className={`ml-1 rounded-md p-0.5 transition cursor-pointer ${
+                          isAtivo
+                            ? 'text-white/80 hover:bg-white/20 hover:text-white'
+                            : 'text-slate-400 hover:bg-rose-50 hover:text-rose-600'
+                        }`}
+                      >
+                        <X size={13} />
+                      </button>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+
+            {/* Nome editável do orçamento ativo */}
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2 pt-1 border-t border-indigo-100/80">
+              <label className="text-[11px] font-bold uppercase text-indigo-800 shrink-0">
+                Nome / Rótulo deste Orçamento:
+              </label>
+              <input
+                type="text"
+                value={formOrcamentoNome}
+                onChange={(e) => setFormOrcamentoNome(e.target.value)}
+                placeholder={`Ex: Orçamento ${activeOrcIdx + 1} (Casal / Queen / Kit Completo)`}
+                className="w-full sm:max-w-sm rounded-xl border border-indigo-200 bg-white px-3 py-1.5 text-xs font-bold text-slate-800 outline-none focus:border-indigo-500"
+              />
+            </div>
+          </div>
+        )}
 
         {/* Grid de Edição Principal */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -1565,10 +2119,14 @@ export function V2PedidoVendasPage() {
 
                 {/* Tabela de Preço com identificação da tabela padrão */}
                 <div className="space-y-1">
-                  <label className="text-xs font-bold uppercase text-slate-500 flex items-center justify-between">
-                    <span>Tabela de Preço</span>
+                  <label className="text-xs font-bold uppercase text-slate-500 flex items-center justify-between gap-1">
+                    <span className="truncate">
+                      {!isEditingConfirmedOrder && formOrcamentoNome
+                        ? `Tabela (${formOrcamentoNome})`
+                        : 'Tabela de Preço'}
+                    </span>
                     {tabelaPrecoAtiva?.is_default && (
-                      <span className="text-[10px] text-purple-600 font-bold bg-purple-50 px-1.5 py-0.5 rounded">
+                      <span className="text-[10px] text-purple-600 font-bold bg-purple-50 px-1.5 py-0.5 rounded shrink-0">
                         ★ Padrão
                       </span>
                     )}
@@ -1622,16 +2180,96 @@ export function V2PedidoVendasPage() {
                     >
                       {/* Estrutura Responsiva dos Campos do Item */}
                       <div className="space-y-3">
-                        {/* LINHA 1 (Todas as telas): Produto do catálogo em uma única linha */}
-                        <div className="w-full">
+                        {/* LINHA 1 (Todas as telas): Produto vinculado à Tabela de Preço selecionada */}
+                        <div className="w-full space-y-2.5">
                           <ProdutoSearchInput
                             item={item}
                             index={idx}
-                            produtos={produtosDisponiveis}
-                            formTabelaPrecoNome={formTabelaPrecoNome}
-                            getPrecosDoProduto={getPrecosDoProduto}
-                            onSelectProduct={handleSelectProduct}
+                            tabelaPrecoAtiva={tabelaPrecoAtiva}
+                            onSelectProductGroup={handleSelectProductGroup}
                           />
+
+                          {/* Seletor interativo de Grade + Opcional (semelhante à Imagem 2) */}
+                          {item.produto_id &&
+                            (() => {
+                              const matchedGroup = groupedTableProducts.find(
+                                (g) =>
+                                  g.productId === item.produto_id ||
+                                  g.items.some((gi) => gi.product_id === item.produto_id)
+                              )
+                              if (!matchedGroup) return null
+
+                              const selectedTblItem =
+                                matchedGroup.items.find(
+                                  (gi) =>
+                                    (item.variation_id && gi.variation_id === item.variation_id) ||
+                                    ((gi.grade || '') === (item.grade || '') &&
+                                      (gi.variacao || '') === (item.variacao || ''))
+                                ) || matchedGroup.items[0]
+
+                              const hasGradeOrOpcional =
+                                matchedGroup.items.length > 1 ||
+                                matchedGroup.hasOpcional ||
+                                Boolean(selectedTblItem?.grade) ||
+                                Boolean(selectedTblItem?.variacao)
+
+                              if (!hasGradeOrOpcional || !selectedTblItem) return null
+
+                              const isGradeOpen = expandedGradeIdx === idx
+                              const selectedLabel = formatGradeVariacaoLabel(
+                                selectedTblItem.grade,
+                                selectedTblItem.variacao
+                              )
+
+                              return (
+                                <div className="space-y-2">
+                                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-indigo-50/60 border border-indigo-200/80 px-3 py-2 text-xs">
+                                    <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                                      <span className="font-bold text-indigo-900">Grade:</span>
+                                      <span className="px-2 py-0.5 rounded-md bg-white border border-indigo-200 font-bold text-slate-800">
+                                        {selectedLabel || 'Padrão'}
+                                      </span>
+                                      {item.opcional_selecionado && item.opcional_nome && (
+                                        <span className="px-2 py-0.5 rounded-md bg-emerald-100 border border-emerald-300 font-bold text-emerald-900">
+                                          + {item.opcional_nome} (+{formatarMoeda(item.opcional_valor || 0)})
+                                        </span>
+                                      )}
+                                      {!item.opcional_selecionado &&
+                                        selectedTblItem.opcional &&
+                                        (Number(selectedTblItem.sugestao_vendas_opcional) ||
+                                          Number(selectedTblItem.valor_venda_opcional) ||
+                                          0) > 0 && (
+                                          <span className="text-[11px] font-medium text-slate-500">
+                                            (Opcional disponível)
+                                          </span>
+                                        )}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => setExpandedGradeIdx(isGradeOpen ? null : idx)}
+                                      className="!w-auto px-2.5 py-1 rounded-lg bg-white border border-indigo-200 text-indigo-700 hover:bg-indigo-100 font-bold text-[11px] transition cursor-pointer"
+                                    >
+                                      {isGradeOpen ? 'Fechar Grade' : 'Selecionar Grade / Opcional'}
+                                    </button>
+                                  </div>
+
+                                  {isGradeOpen && (
+                                    <GradeOpcionalConfigurator
+                                      group={matchedGroup}
+                                      selectedItem={selectedTblItem}
+                                      opcionalSelected={Boolean(item.opcional_selecionado)}
+                                      onSelectGradeItem={(tblIt) =>
+                                        handleSelectGradeForItem(idx, tblIt)
+                                      }
+                                      onToggleOpcional={(checked) =>
+                                        handleToggleOpcionalForItem(idx, selectedTblItem, checked)
+                                      }
+                                      formatMoney={formatarMoeda}
+                                    />
+                                  )}
+                                </div>
+                              )
+                            })()}
                         </div>
 
                         {/* TABLET / DESKTOP (sm+): Linha 2 com Qtd, Preço Unit., Total e Excluir */}
@@ -2025,7 +2663,9 @@ export function V2PedidoVendasPage() {
                   </div>
                 )}
                 <div className="flex justify-between items-center text-sm font-bold text-slate-900 pt-1 border-t border-slate-100">
-                  <span className="uppercase tracking-wider">TOTAL DO PEDIDO:</span>
+                  <span className="uppercase tracking-wider">
+                    {isEditingConfirmedOrder ? 'TOTAL DO PEDIDO:' : 'TOTAL DO ORÇAMENTO:'}
+                  </span>
                   <span className="text-2xl font-black text-slate-950 tabular-nums">
                     {formatarMoeda(formTotalComFrete)}
                   </span>
@@ -2038,19 +2678,22 @@ export function V2PedidoVendasPage() {
               </div>
 
               <div className="pt-2 space-y-2">
+                {!isEditingConfirmedOrder && orcsLivePreview.length >= 2 && (
+                  <button
+                    type="button"
+                    onClick={handleCompararOrcamentosNoForm}
+                    className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-2.5 text-xs font-bold uppercase tracking-wider text-indigo-700 shadow-xs hover:bg-indigo-100 active:scale-95 transition-all text-center cursor-pointer"
+                  >
+                    <Scale size={15} />
+                    Comparar Orçamentos ({orcsLivePreview.length})
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => handleSalvarVenda('proposta')}
-                  className="w-full rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs font-bold uppercase tracking-wider text-amber-800 shadow-xs hover:bg-amber-100 active:scale-95 transition-all text-center cursor-pointer"
+                  onClick={() => void handleSalvarVenda()}
+                  className="w-full rounded-xl bg-[#0D6BAF] px-4 py-3 text-xs font-bold uppercase tracking-wider text-white shadow-xs hover:bg-[#095287] active:scale-95 transition-all text-center cursor-pointer"
                 >
-                  Salvar como Orçamento (Proposta)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSalvarVenda('aprovado')}
-                  className="w-full rounded-xl bg-slate-900 px-4 py-3 text-xs font-bold uppercase tracking-wider text-white shadow-xs hover:bg-slate-800 active:scale-95 transition-all text-center cursor-pointer"
-                >
-                  Salvar como Pedido Aprovado
+                  {isEditingConfirmedOrder ? 'Salvar Alterações do Pedido' : 'Salvar Proposta'}
                 </button>
               </div>
             </div>
@@ -2166,122 +2809,220 @@ export function V2PedidoVendasPage() {
             </div>
           </div>
         )}
+
+        {/* Modal de Comparação de Orçamentos (Preview dentro do formulário) */}
+        <V2OrcamentosComparisonModal
+          isOpen={isCompareModalOpen}
+          onClose={() => {
+            setIsCompareModalOpen(false)
+            setCompareOrcamentosPreview(undefined)
+          }}
+          orcamentosPreview={compareOrcamentosPreview}
+          clientePreviewNome={formClienteNome}
+          clientePreviewCidade={formClienteCidade}
+          dataPreviewEmissao={formDataEmissao}
+          numeroPreview={formNumeroManual || pedidoEdicao?.numero}
+        />
       </div>
     )
   }
 
   // ──────────────────────────────────────────────────────────────────────────
-  // TELA 2: LISTAGEM DE PROPOSTAS & PEDIDOS DE VENDAS
+  // TELA 2: LISTAGEM SEPARADA (PROPOSTAS vs PEDIDOS DE VENDA)
   // ──────────────────────────────────────────────────────────────────────────
+  const abasAtivas = isModoPropostas ? ABAS_PROPOSTAS : ABAS_PEDIDOS
+
   return (
     <div className="w-full max-w-7xl mx-auto px-3 sm:px-6 py-4 sm:py-8 space-y-6 font-sans relative">
-      {/* ── CABEÇALHO PRINCIPAL DA PÁGINA (Botões de topo removidos conforme Imagem 04) ── */}
+      {/* ── CABEÇALHO PRINCIPAL DA PÁGINA ── */}
       <div>
         <div className="flex items-center gap-2.5">
           <span className="inline-flex h-10 w-10 items-center justify-center rounded-2xl bg-sky-50 text-sky-600 border border-sky-100 shadow-xs">
-            <ClipboardList size={22} />
+            {isModoPropostas ? <FileText size={22} /> : <ShoppingBag size={22} />}
           </span>
           <h1 className="text-2xl sm:text-3xl font-black tracking-tight text-slate-900">
-            PROPOSTAS & PEDIDOS DE VENDAS
+            {isModoPropostas ? 'PROPOSTAS COMERCIAIS' : 'PEDIDOS DE VENDA'}
           </h1>
         </div>
         <p className="mt-1 text-xs sm:text-sm text-slate-500 leading-relaxed">
-          Gerencie orçamentos e pedidos de vendas por canais de distribuição e representação.
+          {isModoPropostas
+            ? 'Crie propostas com um ou mais orçamentos, compare opções lado a lado e confirme para gerar o Pedido de Venda.'
+            : 'Gerencie os pedidos confirmados a partir das propostas, faturamento, entregas e cancelamentos.'}
         </p>
       </div>
 
       {/* ── CARDS DE KPIS RESPONSIVOS ── */}
-      <div className="grid gap-2 sm:gap-4 grid-cols-2 lg:grid-cols-4">
-        {/* KPI 1 */}
-        <div className="relative overflow-hidden rounded-xl sm:rounded-2xl border border-slate-100 bg-white p-3 sm:p-5 shadow-xs">
-          <div className="flex items-center justify-between gap-1">
-            <span className="text-[10px] sm:text-xs font-semibold uppercase tracking-wider text-slate-400 truncate">
-              Em Negociação
-            </span>
-            <div className="inline-flex h-6 w-6 sm:h-8 sm:w-8 shrink-0 items-center justify-center rounded-md sm:rounded-lg bg-amber-50 text-amber-600">
-              <FileSpreadsheet className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+      {isModoPropostas ? (
+        <div className="grid gap-2 sm:gap-4 grid-cols-2 lg:grid-cols-4">
+          <div className="relative overflow-hidden rounded-xl sm:rounded-2xl border border-slate-100 bg-white p-3 sm:p-5 shadow-xs">
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[10px] sm:text-xs font-semibold uppercase tracking-wider text-slate-400 truncate">
+                Em Negociação
+              </span>
+              <div className="inline-flex h-6 w-6 sm:h-8 sm:w-8 shrink-0 items-center justify-center rounded-md sm:rounded-lg bg-amber-50 text-amber-600">
+                <FileSpreadsheet className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+              </div>
             </div>
+            <div className="mt-1.5 sm:mt-3">
+              <h3 className="text-sm sm:text-2xl font-black tabular-nums text-slate-900 leading-tight truncate">
+                {formatarMoeda(kpis.orcadoValor)}
+              </h3>
+              <p className="mt-0.5 sm:mt-1 text-[10px] sm:text-xs text-slate-500 font-medium truncate">
+                {kpis.orcadoCount} {kpis.orcadoCount === 1 ? 'proposta' : 'propostas'}
+              </p>
+            </div>
+            <div className="absolute bottom-0 left-0 right-0 h-1 bg-amber-400" />
           </div>
-          <div className="mt-1.5 sm:mt-3">
-            <h3 className="text-sm sm:text-2xl font-black tabular-nums text-slate-900 leading-tight truncate">
-              {formatarMoeda(kpis.orcadoValor)}
-            </h3>
-            <p className="mt-0.5 sm:mt-1 text-[10px] sm:text-xs text-slate-500 font-medium truncate">
-              {kpis.orcadoCount} {kpis.orcadoCount === 1 ? 'proposta' : 'propostas'}
-            </p>
-          </div>
-          <div className="absolute bottom-0 left-0 right-0 h-1 bg-amber-400" />
-        </div>
 
-        {/* KPI 2 */}
-        <div className="relative overflow-hidden rounded-xl sm:rounded-2xl border border-slate-100 bg-white p-3 sm:p-5 shadow-xs">
-          <div className="flex items-center justify-between gap-1">
-            <span className="text-[10px] sm:text-xs font-semibold uppercase tracking-wider text-slate-400 truncate">
-              Aprovados
-            </span>
-            <div className="inline-flex h-6 w-6 sm:h-8 sm:w-8 shrink-0 items-center justify-center rounded-md sm:rounded-lg bg-blue-50 text-blue-600">
-              <CheckCircle className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+          <div className="relative overflow-hidden rounded-xl sm:rounded-2xl border border-slate-100 bg-white p-3 sm:p-5 shadow-xs">
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[10px] sm:text-xs font-semibold uppercase tracking-wider text-slate-400 truncate">
+                Orçamentos Cotados
+              </span>
+              <div className="inline-flex h-6 w-6 sm:h-8 sm:w-8 shrink-0 items-center justify-center rounded-md sm:rounded-lg bg-indigo-50 text-indigo-600">
+                <Scale className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+              </div>
             </div>
+            <div className="mt-1.5 sm:mt-3">
+              <h3 className="text-sm sm:text-2xl font-black tabular-nums text-slate-900 leading-tight truncate">
+                {kpis.totalOrcamentosCount}
+              </h3>
+              <p className="mt-0.5 sm:mt-1 text-[10px] sm:text-xs text-slate-500 font-medium truncate">
+                Opções nas propostas abertas
+              </p>
+            </div>
+            <div className="absolute bottom-0 left-0 right-0 h-1 bg-indigo-500" />
           </div>
-          <div className="mt-1.5 sm:mt-3">
-            <h3 className="text-sm sm:text-2xl font-black tabular-nums text-slate-900 leading-tight truncate">
-              {formatarMoeda(kpis.aprovadoValor)}
-            </h3>
-            <p className="mt-0.5 sm:mt-1 text-[10px] sm:text-xs text-slate-500 font-medium truncate">
-              {kpis.aprovadoCount} {kpis.aprovadoCount === 1 ? 'pedido' : 'pedidos'}
-            </p>
-          </div>
-          <div className="absolute bottom-0 left-0 right-0 h-1 bg-blue-500" />
-        </div>
 
-        {/* KPI 3 */}
-        <div className="relative overflow-hidden rounded-xl sm:rounded-2xl border border-slate-100 bg-white p-3 sm:p-5 shadow-xs">
-          <div className="flex items-center justify-between gap-1">
-            <span className="text-[10px] sm:text-xs font-semibold uppercase tracking-wider text-slate-400 truncate">
-              Faturado
-            </span>
-            <div className="inline-flex h-6 w-6 sm:h-8 sm:w-8 shrink-0 items-center justify-center rounded-md sm:rounded-lg bg-emerald-50 text-emerald-600">
-              <DollarSign className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+          <div className="relative overflow-hidden rounded-xl sm:rounded-2xl border border-slate-100 bg-white p-3 sm:p-5 shadow-xs">
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[10px] sm:text-xs font-semibold uppercase tracking-wider text-slate-400 truncate">
+                Confirmadas (Pedidos)
+              </span>
+              <div className="inline-flex h-6 w-6 sm:h-8 sm:w-8 shrink-0 items-center justify-center rounded-md sm:rounded-lg bg-emerald-50 text-emerald-600">
+                <CheckCircle className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+              </div>
             </div>
+            <div className="mt-1.5 sm:mt-3">
+              <h3 className="text-sm sm:text-2xl font-black tabular-nums text-slate-900 leading-tight truncate">
+                {formatarMoeda(kpis.confirmadasValor)}
+              </h3>
+              <p className="mt-0.5 sm:mt-1 text-[10px] sm:text-xs text-slate-500 font-medium truncate">
+                {kpis.confirmadasCount} {kpis.confirmadasCount === 1 ? 'convertida' : 'convertidas'} no período
+              </p>
+            </div>
+            <div className="absolute bottom-0 left-0 right-0 h-1 bg-emerald-500" />
           </div>
-          <div className="mt-1.5 sm:mt-3">
-            <h3 className="text-sm sm:text-2xl font-black tabular-nums text-slate-900 leading-tight truncate">
-              {formatarMoeda(kpis.faturadoValor)}
-            </h3>
-            <p className="mt-0.5 sm:mt-1 text-[10px] sm:text-xs text-slate-500 font-medium truncate">
-              A receber
-            </p>
-          </div>
-          <div className="absolute bottom-0 left-0 right-0 h-1 bg-emerald-500" />
-        </div>
 
-        {/* KPI 4 */}
-        <div className="relative overflow-hidden rounded-xl sm:rounded-2xl border border-slate-100 bg-white p-3 sm:p-5 shadow-xs">
-          <div className="flex items-center justify-between gap-1">
-            <span className="text-[10px] sm:text-xs font-semibold uppercase tracking-wider text-slate-400 truncate">
-              Entregues
-            </span>
-            <div className="inline-flex h-6 w-6 sm:h-8 sm:w-8 shrink-0 items-center justify-center rounded-md sm:rounded-lg bg-purple-50 text-purple-600">
-              <Truck className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+          <div className="relative overflow-hidden rounded-xl sm:rounded-2xl border border-slate-100 bg-white p-3 sm:p-5 shadow-xs">
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[10px] sm:text-xs font-semibold uppercase tracking-wider text-slate-400 truncate">
+                Canceladas
+              </span>
+              <div className="inline-flex h-6 w-6 sm:h-8 sm:w-8 shrink-0 items-center justify-center rounded-md sm:rounded-lg bg-rose-50 text-rose-600">
+                <XCircle className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+              </div>
             </div>
+            <div className="mt-1.5 sm:mt-3">
+              <h3 className="text-sm sm:text-2xl font-black tabular-nums text-slate-900 leading-tight truncate">
+                {kpis.canceladasPropostaCount}
+              </h3>
+              <p className="mt-0.5 sm:mt-1 text-[10px] sm:text-xs text-slate-500 font-medium truncate">
+                No período
+              </p>
+            </div>
+            <div className="absolute bottom-0 left-0 right-0 h-1 bg-rose-400" />
           </div>
-          <div className="mt-1.5 sm:mt-3">
-            <h3 className="text-sm sm:text-2xl font-black tabular-nums text-slate-900 leading-tight truncate">
-              {kpis.entregueCount}
-            </h3>
-            <p className="mt-0.5 sm:mt-1 text-[10px] sm:text-xs text-slate-500 font-medium truncate">
-              No período
-            </p>
-          </div>
-          <div className="absolute bottom-0 left-0 right-0 h-1 bg-purple-500" />
         </div>
-      </div>
+      ) : (
+        <div className="grid gap-2 sm:gap-4 grid-cols-2 lg:grid-cols-4">
+          <div className="relative overflow-hidden rounded-xl sm:rounded-2xl border border-slate-100 bg-white p-3 sm:p-5 shadow-xs">
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[10px] sm:text-xs font-semibold uppercase tracking-wider text-slate-400 truncate">
+                Aprovados
+              </span>
+              <div className="inline-flex h-6 w-6 sm:h-8 sm:w-8 shrink-0 items-center justify-center rounded-md sm:rounded-lg bg-blue-50 text-blue-600">
+                <CheckCircle className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+              </div>
+            </div>
+            <div className="mt-1.5 sm:mt-3">
+              <h3 className="text-sm sm:text-2xl font-black tabular-nums text-slate-900 leading-tight truncate">
+                {formatarMoeda(kpis.aprovadoValor)}
+              </h3>
+              <p className="mt-0.5 sm:mt-1 text-[10px] sm:text-xs text-slate-500 font-medium truncate">
+                {kpis.aprovadoCount} {kpis.aprovadoCount === 1 ? 'pedido' : 'pedidos'}
+              </p>
+            </div>
+            <div className="absolute bottom-0 left-0 right-0 h-1 bg-blue-500" />
+          </div>
+
+          <div className="relative overflow-hidden rounded-xl sm:rounded-2xl border border-slate-100 bg-white p-3 sm:p-5 shadow-xs">
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[10px] sm:text-xs font-semibold uppercase tracking-wider text-slate-400 truncate">
+                Faturados
+              </span>
+              <div className="inline-flex h-6 w-6 sm:h-8 sm:w-8 shrink-0 items-center justify-center rounded-md sm:rounded-lg bg-purple-50 text-purple-600">
+                <DollarSign className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+              </div>
+            </div>
+            <div className="mt-1.5 sm:mt-3">
+              <h3 className="text-sm sm:text-2xl font-black tabular-nums text-slate-900 leading-tight truncate">
+                {formatarMoeda(kpis.faturadoValor)}
+              </h3>
+              <p className="mt-0.5 sm:mt-1 text-[10px] sm:text-xs text-slate-500 font-medium truncate">
+                {kpis.faturadoCount} {kpis.faturadoCount === 1 ? 'pedido' : 'pedidos'} a receber
+              </p>
+            </div>
+            <div className="absolute bottom-0 left-0 right-0 h-1 bg-purple-500" />
+          </div>
+
+          <div className="relative overflow-hidden rounded-xl sm:rounded-2xl border border-slate-100 bg-white p-3 sm:p-5 shadow-xs">
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[10px] sm:text-xs font-semibold uppercase tracking-wider text-slate-400 truncate">
+                Entregues
+              </span>
+              <div className="inline-flex h-6 w-6 sm:h-8 sm:w-8 shrink-0 items-center justify-center rounded-md sm:rounded-lg bg-emerald-50 text-emerald-600">
+                <Truck className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+              </div>
+            </div>
+            <div className="mt-1.5 sm:mt-3">
+              <h3 className="text-sm sm:text-2xl font-black tabular-nums text-slate-900 leading-tight truncate">
+                {formatarMoeda(kpis.entregueValor)}
+              </h3>
+              <p className="mt-0.5 sm:mt-1 text-[10px] sm:text-xs text-slate-500 font-medium truncate">
+                {kpis.entregueCount} {kpis.entregueCount === 1 ? 'entregue' : 'entregues'} no período
+              </p>
+            </div>
+            <div className="absolute bottom-0 left-0 right-0 h-1 bg-emerald-500" />
+          </div>
+
+          <div className="relative overflow-hidden rounded-xl sm:rounded-2xl border border-slate-100 bg-white p-3 sm:p-5 shadow-xs">
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[10px] sm:text-xs font-semibold uppercase tracking-wider text-slate-400 truncate">
+                Total em Pedidos
+              </span>
+              <div className="inline-flex h-6 w-6 sm:h-8 sm:w-8 shrink-0 items-center justify-center rounded-md sm:rounded-lg bg-sky-50 text-sky-600">
+                <ShoppingBag className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+              </div>
+            </div>
+            <div className="mt-1.5 sm:mt-3">
+              <h3 className="text-sm sm:text-2xl font-black tabular-nums text-slate-900 leading-tight truncate">
+                {formatarMoeda(kpis.totalPedidosValor)}
+              </h3>
+              <p className="mt-0.5 sm:mt-1 text-[10px] sm:text-xs text-slate-500 font-medium truncate">
+                {kpis.totalPedidosCount} {kpis.totalPedidosCount === 1 ? 'pedido ativo' : 'pedidos ativos'}
+              </p>
+            </div>
+            <div className="absolute bottom-0 left-0 right-0 h-1 bg-sky-500" />
+          </div>
+        </div>
+      )}
 
       {/* ── CARD COM ABAS, SELEÇÃO DE ANO/MÊS E BUSCA ── */}
       <div className="rounded-2xl border border-slate-200/80 bg-white p-4 sm:p-5 shadow-xs space-y-4">
         {/* Abas */}
         <div className="flex gap-4 border-b border-slate-100 pb-3 overflow-x-auto">
-          {ABAS_STATUS.map((aba) => {
+          {abasAtivas.map((aba) => {
             const isSelected = filtroStatus === aba.value
             const count = contagemAbas[aba.value] ?? 0
 
@@ -2373,8 +3114,8 @@ export function V2PedidoVendasPage() {
         </div>
       </div>
 
-      {/* ── BARRA FLUTUANTE DE COMPARAÇÃO (ATÉ 5 ORÇAMENTOS DO MESMO CLIENTE) ── */}
-      {selectedPropostaIds.length > 0 && (
+      {/* ── BARRA FLUTUANTE DE COMPARAÇÃO (ATÉ 5 PROPOSTAS DO MESMO CLIENTE) ── */}
+      {isModoPropostas && selectedPropostaIds.length > 0 && (
         <div className="rounded-2xl border border-indigo-200 bg-gradient-to-r from-indigo-50 via-white to-indigo-50 p-3.5 shadow-sm flex flex-wrap items-center justify-between gap-3 animate-in fade-in duration-200">
           <div className="flex items-center gap-2.5">
             <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-indigo-600 text-white font-bold text-xs shadow-xs">
@@ -2383,8 +3124,8 @@ export function V2PedidoVendasPage() {
             <div>
               <p className="text-xs font-bold text-slate-900">
                 {selectedPropostaIds.length === 1
-                  ? '1 orçamento selecionado (selecione mais para comparar até 5 do mesmo cliente)'
-                  : `${selectedPropostaIds.length} orçamentos selecionados para comparar`}
+                  ? '1 proposta selecionada (selecione mais para comparar até 5 do mesmo cliente)'
+                  : `${selectedPropostaIds.length} propostas selecionadas para comparar`}
               </p>
               <p className="text-[10px] text-indigo-700 font-medium">
                 Cliente:{' '}
@@ -2416,43 +3157,50 @@ export function V2PedidoVendasPage() {
         </div>
       )}
 
-      {/* ── TABELA DE VENDAS E PROPOSTAS (AÇÕES OCULTADAS NA LINHA - REQUISITO IMAGEM 02) ── */}
+      {/* ── TABELA DE PROPOSTAS / PEDIDOS DE VENDA ── */}
       <div className="rounded-2xl border border-slate-200/80 bg-white shadow-xs overflow-hidden">
         {loading ? (
           <div className="flex flex-col items-center justify-center py-16 gap-3">
             <div className="h-8 w-8 animate-spin rounded-full border-4 border-slate-200 border-t-sky-600" />
-            <p className="text-xs font-bold uppercase tracking-wider text-slate-400">Carregando pedidos...</p>
+            <p className="text-xs font-bold uppercase tracking-wider text-slate-400">
+              {isModoPropostas ? 'Carregando propostas...' : 'Carregando pedidos...'}
+            </p>
           </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-xs text-slate-700 min-w-[780px]">
               <thead>
                 <tr className="border-b border-slate-100 bg-slate-50/60">
-                  {/* Ícone da coluna de comparação clicável */}
-                  <th className="w-12 px-3 py-3.5 text-center text-xs font-bold tracking-wider text-slate-400 uppercase">
-                    <button
-                      type="button"
-                      disabled={selectedPropostaIds.length < 2}
-                      onClick={() => handleOpenComparar()}
-                      title={
-                        selectedPropostaIds.length >= 2
-                          ? `Clique para comparar os ${selectedPropostaIds.length} orçamentos selecionados`
-                          : 'Marque até 5 orçamentos do mesmo cliente para comparar'
-                      }
-                      className={`inline-flex items-center justify-center p-1.5 rounded-lg transition-all ${
-                        selectedPropostaIds.length >= 2
-                          ? 'bg-indigo-600 text-white shadow-xs hover:bg-indigo-700 cursor-pointer animate-pulse'
-                          : 'text-slate-400 hover:text-slate-600'
-                      }`}
-                    >
-                      <Scale size={15} />
-                    </button>
+                  {isModoPropostas && (
+                    <th className="w-12 px-3 py-3.5 text-center text-xs font-bold tracking-wider text-slate-400 uppercase">
+                      <button
+                        type="button"
+                        disabled={selectedPropostaIds.length < 2}
+                        onClick={() => handleOpenComparar()}
+                        title={
+                          selectedPropostaIds.length >= 2
+                            ? `Clique para comparar as ${selectedPropostaIds.length} propostas selecionadas`
+                            : 'Marque até 5 propostas do mesmo cliente para comparar'
+                        }
+                        className={`inline-flex items-center justify-center p-1.5 rounded-lg transition-all ${
+                          selectedPropostaIds.length >= 2
+                            ? 'bg-indigo-600 text-white shadow-xs hover:bg-indigo-700 cursor-pointer animate-pulse'
+                            : 'text-slate-400 hover:text-slate-600'
+                        }`}
+                      >
+                        <Scale size={15} />
+                      </button>
+                    </th>
+                  )}
+                  <th className="px-4 py-3.5 text-left font-bold tracking-wider text-slate-400 uppercase">
+                    {isModoPropostas ? 'Nº Proposta' : 'Nº Pedido'}
                   </th>
-                  <th className="px-4 py-3.5 text-left font-bold tracking-wider text-slate-400 uppercase">Nº Venda</th>
                   <th className="px-4 py-3.5 text-left font-bold tracking-wider text-slate-400 uppercase">Data</th>
                   <th className="px-4 py-3.5 text-left font-bold tracking-wider text-slate-400 uppercase">Canal</th>
                   <th className="px-4 py-3.5 text-left font-bold tracking-wider text-slate-400 uppercase">Cliente</th>
-                  <th className="px-4 py-3.5 text-left font-bold tracking-wider text-slate-400 uppercase">Status</th>
+                  <th className="px-4 py-3.5 text-left font-bold tracking-wider text-slate-400 uppercase">
+                    {isModoPropostas ? 'Orçamentos / Status' : 'Status'}
+                  </th>
                   <th className="px-4 py-3.5 text-left font-bold tracking-wider text-slate-400 uppercase">Pagamento</th>
                   <th className="px-4 py-3.5 text-right font-bold tracking-wider text-slate-400 uppercase">Total</th>
                 </tr>
@@ -2460,31 +3208,38 @@ export function V2PedidoVendasPage() {
               <tbody className="divide-y divide-slate-100">
                 {pedidosFiltrados.map((p) => {
                   const isCheckedCompare = selectedPropostaIds.includes(p.id)
+                  const orcs = getOrcamentosDaProposta(p)
+                  const minOrc = orcs.length > 0 ? Math.min(...orcs.map((o) => o.total || 0)) : p.total
+                  const maxOrc = orcs.length > 0 ? Math.max(...orcs.map((o) => o.total || 0)) : p.total
 
                   return (
                     <tr
                       key={p.id}
                       className="hover:bg-slate-50/80 transition-colors"
                     >
-                      {/* Checkbox Comparar */}
-                      <td className="px-3 py-4 text-center">
-                        <input
-                          type="checkbox"
-                          checked={isCheckedCompare}
-                          onChange={(e) => handleToggleSelectProposta(p.id, e as any)}
-                          title="Selecionar para comparar orçamentos do mesmo cliente (até 5)"
-                          aria-label={`Selecionar venda ${formatarNumeroVendaExibicao(p.numero)} para comparar`}
-                          className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
-                        />
-                      </td>
+                      {isModoPropostas && (
+                        <td className="px-3 py-4 text-center">
+                          <input
+                            type="checkbox"
+                            checked={isCheckedCompare}
+                            onChange={(e) => handleToggleSelectProposta(p.id, e as any)}
+                            title="Selecionar para comparar propostas do mesmo cliente (até 5)"
+                            aria-label={`Selecionar proposta ${formatarNumeroVendaExibicao(p.numero)} para comparar`}
+                            className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                          />
+                        </td>
+                      )}
 
-                      {/* Nº Venda Clicável para abrir o Drawer de Detalhes (Imagem 02) */}
+                      {/* Nº Clicável para abrir o Drawer de Detalhes */}
                       <td className="px-4 py-4 tabular-nums">
                         <button
                           type="button"
-                          onClick={() => setVisualizandoPedido(p)}
+                          onClick={() => {
+                            setDrawerOrcIdx(0)
+                            setVisualizandoPedido(p)
+                          }}
                           className="inline-flex items-center gap-1.5 text-sky-700 hover:text-sky-950 font-black hover:underline group cursor-pointer text-left text-xs"
-                          title="Clique para abrir detalhes, opções e ações deste pedido"
+                          title="Clique para abrir detalhes, opções e ações"
                         >
                           <Eye size={13} className="text-sky-500 group-hover:scale-110 transition-transform shrink-0" />
                           <span>{formatarNumeroVendaExibicao(p.numero)}</span>
@@ -2513,27 +3268,58 @@ export function V2PedidoVendasPage() {
                         </div>
                       </td>
 
-                      {/* Status */}
+                      {/* Status & Badge de Múltiplos Orçamentos */}
                       <td className="px-4 py-4">
-                        {renderStatusBadge(p.status)}
-                      </td>
-
-                      {/* Pagamento */}
-                      <td className="px-4 py-4 font-medium text-slate-600">
-                        <div className="flex flex-col">
-                          <span>{p.formaPagamento}</span>
-                          {/* Só mostra linha de parcelas se a forma não tem "Nx" já embutido */}
-                          {!p.formaPagamento?.match(/\dx/i) && (
-                            <span className="text-[10px] text-slate-400">
-                              {p.numeroParcelas > 1 ? `${p.numeroParcelas} parcelas` : 'À vista'}
-                            </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {renderStatusBadge(p.status)}
+                          {isModoPropostas && orcs.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={(e) => handleOpenCompararProposta(p, e)}
+                              className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2.5 py-1 text-[11px] font-bold text-indigo-700 border border-indigo-200 hover:bg-indigo-100 transition cursor-pointer"
+                              title="Comparar os orçamentos desta proposta"
+                            >
+                              <Scale size={12} />
+                              Comparar ({orcs.length})
+                            </button>
                           )}
                         </div>
                       </td>
 
+                      {/* Pagamento */}
+                      <td className="px-4 py-4 font-medium text-slate-600">
+                        {isModoPropostas && orcs.length > 1 ? (
+                          <span className="text-[11px] font-semibold text-indigo-700">
+                            {orcs.length} opções cotadas
+                          </span>
+                        ) : (
+                          <div className="flex flex-col">
+                            <span>{p.formaPagamento}</span>
+                            {!p.formaPagamento?.match(/\dx/i) && (
+                              <span className="text-[10px] text-slate-400">
+                                {p.numeroParcelas > 1 ? `${p.numeroParcelas} parcelas` : 'À vista'}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </td>
+
                       {/* Total */}
                       <td className="px-4 py-4 text-right font-black text-slate-900 tabular-nums">
-                        {formatarMoeda(p.total)}
+                        {isModoPropostas && orcs.length > 1 ? (
+                          <div className="flex flex-col items-end">
+                            <span>
+                              {minOrc === maxOrc
+                                ? formatarMoeda(minOrc)
+                                : `${formatarMoeda(minOrc)} ~ ${formatarMoeda(maxOrc)}`}
+                            </span>
+                            <span className="text-[10px] font-semibold text-slate-400">
+                              {orcs.length} orçamentos
+                            </span>
+                          </div>
+                        ) : (
+                          formatarMoeda(p.total)
+                        )}
                       </td>
                     </tr>
                   )
@@ -2541,11 +3327,13 @@ export function V2PedidoVendasPage() {
 
                 {!loading && pedidosFiltrados.length === 0 && (
                   <tr>
-                    <td colSpan={8} className="py-16 text-center text-slate-400">
+                    <td colSpan={isModoPropostas ? 8 : 7} className="py-16 text-center text-slate-400">
                       <div className="flex flex-col items-center justify-center gap-2">
                         <ClipboardList size={32} className="text-slate-300" />
                         <span className="text-xs font-bold uppercase tracking-wider">
-                          Nenhum pedido ou proposta encontrada neste filtro.
+                          {isModoPropostas
+                            ? 'Nenhuma proposta encontrada neste filtro.'
+                            : 'Nenhum pedido de venda encontrado neste filtro.'}
                         </span>
                       </div>
                     </td>
@@ -2557,12 +3345,12 @@ export function V2PedidoVendasPage() {
         )}
       </div>
 
-      {/* ── BOTÃO FLUTUANTE "+ NOVA VENDA / PROPOSTA" (FAB COMPLETO) ── */}
+      {/* ── BOTÃO FLUTUANTE "+ NOVA PROPOSTA" (SEMPRE INCLUI NOVA PROPOSTA EM AMBOS OS MENUS) ── */}
       <button
         type="button"
         onClick={handleNovoPedido}
-        title="Nova Venda / Proposta"
-        aria-label="Adicionar Nova Venda ou Proposta"
+        title="Incluir Nova Proposta"
+        aria-label="Incluir Nova Proposta"
         className="fixed bottom-20 sm:bottom-6 right-4 sm:right-6 z-40 flex items-center gap-2 rounded-full bg-[#0D6BAF] text-white shadow-2xl hover:bg-[#095287] hover:scale-105 active:scale-95 transition-all cursor-pointer ring-4 ring-white/80 px-4 py-3 sm:px-5 sm:py-3.5"
       >
         <Plus size={22} strokeWidth={2.8} />
@@ -2572,382 +3360,462 @@ export function V2PedidoVendasPage() {
       {/* ── MODAL DE COMPARAÇÃO DE ORÇAMENTOS V2 ── */}
       <V2OrcamentosComparisonModal
         isOpen={isCompareModalOpen}
-        onClose={() => setIsCompareModalOpen(false)}
-        propostas={pedidos}
+        onClose={() => {
+          setIsCompareModalOpen(false)
+          setComparePropostaAlvo(null)
+          setCompareOrcamentosPreview(undefined)
+        }}
+        propostaAlvo={comparePropostaAlvo}
+        onConfirmarOrcamento={handleConfirmarOrcamentoDaProposta}
+        propostas={pedidosDoModo}
         selectedIds={selectedPropostaIds}
         initialAId={compareAId}
         initialBId={compareBId}
         onAprovarProposta={handleAprovar}
       />
 
-      {/* ── DRAWER LATERAL DIREITO DE DETALHES E AÇÕES DA VENDA (AO ESTILO DA V2 - IMAGEM 03) ── */}
-      {visualizandoPedido && (
-        <>
-          {/* Backdrop escuro com clique para fechar */}
-          <div
-            onClick={() => setVisualizandoPedido(null)}
-            className="fixed inset-0 bg-slate-950/40 backdrop-blur-xs z-50 transition-opacity duration-300"
-          />
+      {/* ── DRAWER LATERAL DIREITO DE DETALHES E AÇÕES ── */}
+      {visualizandoPedido && (() => {
+        const drawerOrcs = getOrcamentosDaProposta(visualizandoPedido)
+        const isPropostaDrawer =
+          visualizandoPedido.status === 'proposta' ||
+          (visualizandoPedido.status === 'cancelado' && visualizandoPedido.origem_cancelamento === 'proposta')
+        const hasMultiOrcs = isPropostaDrawer && drawerOrcs.length > 1
+        const safeDrawerOrcIdx = Math.min(drawerOrcIdx, Math.max(0, drawerOrcs.length - 1))
+        const orcAtivo = hasMultiOrcs ? drawerOrcs[safeDrawerOrcIdx] : null
 
-          {/* Drawer Lateral Deslizante */}
-          <div
-            className="fixed top-0 right-0 bottom-0 w-full max-w-xl bg-white shadow-2xl z-50 flex flex-col transform transition-transform duration-300 ease-out font-sans animate-in slide-in-from-right duration-300"
-            role="dialog"
-            aria-modal="true"
-          >
-            {/* Header do Drawer */}
-            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100 bg-[#0D6BAF] text-white">
-              <div className="flex items-center gap-2.5">
-                <div className="h-9 w-9 rounded-xl bg-white/15 flex items-center justify-center">
-                  <ClipboardList size={20} className="text-white" />
-                </div>
-                <div>
-                  <h2 className="text-base font-black tracking-tight leading-tight">
-                    Venda {formatarNumeroVendaExibicao(visualizandoPedido.numero)}
-                  </h2>
-                  <p className="text-[11px] text-white/70 mt-0.5">
-                    Canal: {visualizandoPedido.canal === 'distribuicao' ? 'Distribuição' : 'Representação'} · Emissão:{' '}
-                    {formatarData(visualizandoPedido.dataEmissao)}
-                  </p>
-                </div>
-              </div>
+        const itensExibidos = orcAtivo ? orcAtivo.itens : visualizandoPedido.itens
+        const subtotalExibido = orcAtivo ? orcAtivo.subtotal : visualizandoPedido.subtotal
+        const freteExibido = orcAtivo ? (orcAtivo.frete || 0) : (visualizandoPedido.frete || 0)
+        const totalExibido = orcAtivo ? orcAtivo.total : visualizandoPedido.total
+        const formaPagExibida = orcAtivo ? orcAtivo.formaPagamento : visualizandoPedido.formaPagamento
+        const numParcelasExibido = orcAtivo ? orcAtivo.numeroParcelas : visualizandoPedido.numeroParcelas
+        const desc5xExibido = orcAtivo ? (orcAtivo.desconto5xPercentual ?? 5) : (visualizandoPedido.desconto5xPercentual ?? 5)
+        const total5xExibido = orcAtivo ? orcAtivo.total5x : visualizandoPedido.total5x
+        const descVistaExibido = orcAtivo ? (orcAtivo.descontoVistaPercentual ?? 10) : (visualizandoPedido.descontoVistaPercentual ?? 10)
+        const totalVistaExibido = orcAtivo ? orcAtivo.totalVista : visualizandoPedido.totalVista
+        const obsExibida = orcAtivo ? orcAtivo.observacao : visualizandoPedido.observacao
+        const orcConfirmadoNome =
+          visualizandoPedido.orcamento_aprovado_id && drawerOrcs.length > 1
+            ? drawerOrcs.find((o) => o.id === visualizandoPedido.orcamento_aprovado_id)?.nome
+            : null
 
-              <div className="flex items-center gap-2">
-                {renderStatusBadge(visualizandoPedido.status)}
-                <button
-                  type="button"
-                  onClick={() => setVisualizandoPedido(null)}
-                  className="p-1.5 rounded-lg text-white/70 hover:text-white hover:bg-white/10 transition cursor-pointer"
-                >
-                  <X size={20} />
-                </button>
-              </div>
-            </div>
+        return (
+          <>
+            {/* Backdrop escuro com clique para fechar */}
+            <div
+              onClick={() => setVisualizandoPedido(null)}
+              className="fixed inset-0 bg-slate-950/40 backdrop-blur-xs z-50 transition-opacity duration-300"
+            />
 
-            {/* Conteúdo com Scroll Independente */}
-            <div className="flex-1 overflow-y-auto p-6 space-y-5 text-xs text-slate-700">
-              {/* Card Cliente */}
-              <div className="rounded-2xl bg-slate-50 p-4 border border-slate-200/80 space-y-2">
-                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
-                  Cliente & Entrega
-                </span>
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            {/* Drawer Lateral Deslizante */}
+            <div
+              className="fixed top-0 right-0 bottom-0 w-full max-w-xl bg-white shadow-2xl z-50 flex flex-col transform transition-transform duration-300 ease-out font-sans animate-in slide-in-from-right duration-300"
+              role="dialog"
+              aria-modal="true"
+            >
+              {/* Header do Drawer */}
+              <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100 bg-[#0D6BAF] text-white">
+                <div className="flex items-center gap-2.5">
+                  <div className="h-9 w-9 rounded-xl bg-white/15 flex items-center justify-center">
+                    <ClipboardList size={20} className="text-white" />
+                  </div>
                   <div>
-                    <h3 className="text-sm font-bold text-slate-900">{visualizandoPedido.cliente_nome}</h3>
-                    {visualizandoPedido.cliente_cidade && (
-                      <p className="text-slate-500 text-[11px] mt-0.5">{visualizandoPedido.cliente_cidade}</p>
-                    )}
-                    {visualizandoPedido.cliente_documento && (
-                      <p className="text-slate-400 text-[10px] mt-0.5">Doc: {visualizandoPedido.cliente_documento}</p>
-                    )}
+                    <h2 className="text-base font-black tracking-tight leading-tight">
+                      {isPropostaDrawer ? 'Proposta' : 'Pedido'} {formatarNumeroVendaExibicao(visualizandoPedido.numero)}
+                    </h2>
+                    <p className="text-[11px] text-white/70 mt-0.5">
+                      Canal: {visualizandoPedido.canal === 'distribuicao' ? 'Distribuição' : 'Representação'} · Emissão:{' '}
+                      {formatarData(visualizandoPedido.dataEmissao)}
+                      {orcConfirmadoNome ? ` · ${orcConfirmadoNome}` : ''}
+                    </p>
                   </div>
+                </div>
 
-                  <div className="sm:text-right">
-                    <span className="text-slate-400 text-[10px] uppercase font-bold block">
-                      {visualizandoPedido.status === 'entregue' ? 'Data da Entrega' : 'Previsão Entrega'}
-                    </span>
-                    <span className="font-bold text-slate-800 text-xs">
-                      {visualizandoPedido.status === 'entregue' && visualizandoPedido.dataEntrega
-                        ? formatarData(visualizandoPedido.dataEntrega)
-                        : visualizandoPedido.dataPrevistaEntrega
-                          ? formatarData(visualizandoPedido.dataPrevistaEntrega)
-                          : 'Não definida'}
-                    </span>
-                    {visualizandoPedido.dataVencimento && (
-                      <div className="mt-1">
-                        <span className="text-slate-400 text-[10px] uppercase font-bold block">
-                          Vencimento
-                        </span>
-                        <span className="font-bold text-slate-800 text-xs">
-                          {formatarData(visualizandoPedido.dataVencimento)}
-                        </span>
-                      </div>
-                    )}
-                    {visualizandoPedido.formaPagamento && (
-                      <div className="mt-1">
-                        <span className="text-slate-400 text-[10px] uppercase font-bold block">
-                          Forma de Pagamento
-                        </span>
-                        <span className="font-bold text-slate-800 text-xs">
-                          {visualizandoPedido.formaPagamento}
-                          {/* Se a forma já inclui "Nx" não duplicar a info de parcelas */}
-                          {!visualizandoPedido.formaPagamento?.match(/\dx/i) && (
-                            Number(visualizandoPedido.numeroParcelas) > 1
-                              ? ` (${visualizandoPedido.numeroParcelas}x de ${formatarMoeda(visualizandoPedido.total / visualizandoPedido.numeroParcelas)})`
-                              : ' (À vista)'
-                          )}
-                        </span>
-                      </div>
-                    )}
-                  </div>
+                <div className="flex items-center gap-2">
+                  {renderStatusBadge(visualizandoPedido.status)}
+                  <button
+                    type="button"
+                    onClick={() => setVisualizandoPedido(null)}
+                    className="p-1.5 rounded-lg text-white/70 hover:text-white hover:bg-white/10 transition cursor-pointer"
+                  >
+                    <X size={20} />
+                  </button>
                 </div>
               </div>
 
-              {/* Tabela de Produtos */}
-              <div className="space-y-2">
-                <span className="text-xs font-bold uppercase text-slate-500 block">Produtos da Proposta</span>
-                <div className="rounded-2xl border border-slate-200/80 overflow-hidden">
-                  <table className="w-full text-left">
-                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-400 font-bold uppercase text-[10px]">
-                      <tr>
-                        <th className="px-3.5 py-2.5">Item</th>
-                        <th className="px-3 py-2.5 text-center">Qtd</th>
-                        <th className="px-3 py-2.5 text-right">Preço Unit.</th>
-                        <th className="px-3.5 py-2.5 text-right">Total</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {visualizandoPedido.itens.map((it, idx) => (
-                        <tr key={idx} className="hover:bg-slate-50/50">
-                          <td className="px-3.5 py-2.5 font-semibold text-slate-800">{it.produto_nome}</td>
-                          <td className="px-3 py-2.5 text-center tabular-nums font-bold">{it.quantidade}</td>
-                          <td className="px-3 py-2.5 text-right tabular-nums text-slate-600">
-                            {formatarMoeda(it.preco_unitario)}
+              {/* Conteúdo com Scroll Independente */}
+              <div className="flex-1 overflow-y-auto p-6 space-y-5 text-xs text-slate-700">
+                {/* Seletor de Orçamentos quando a Proposta tem mais de 1 orçamento */}
+                {hasMultiOrcs && (
+                  <div className="rounded-2xl border border-indigo-200 bg-indigo-50/70 p-4 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-700 block">
+                          Orçamentos desta Proposta ({drawerOrcs.length})
+                        </span>
+                        <p className="text-[11px] text-slate-600 mt-0.5">
+                          Selecione uma opção para visualizar os detalhes ou compare lado a lado.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenCompararProposta(visualizandoPedido)}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-2 text-[11px] font-bold text-white shadow-xs hover:bg-indigo-700 transition cursor-pointer shrink-0"
+                      >
+                        <Scale size={14} /> Comparar
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap gap-1.5">
+                      {drawerOrcs.map((orc, idx) => {
+                        const isAtivo = idx === safeDrawerOrcIdx
+                        return (
+                          <button
+                            key={orc.id}
+                            type="button"
+                            onClick={() => setDrawerOrcIdx(idx)}
+                            className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold transition cursor-pointer border ${
+                              isAtivo
+                                ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                                : 'bg-white text-slate-700 border-indigo-200 hover:bg-indigo-100/50'
+                            }`}
+                          >
+                            <span>{orc.nome || `Orçamento ${idx + 1}`}</span>
+                            <span
+                              className={`text-[10px] font-black tabular-nums px-1.5 py-0.5 rounded ${
+                                isAtivo ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-700'
+                              }`}
+                            >
+                              {formatarMoeda(orc.total)}
+                            </span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Card Cliente */}
+                <div className="rounded-2xl bg-slate-50 p-4 border border-slate-200/80 space-y-2">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                    Cliente & Entrega
+                  </span>
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900">{visualizandoPedido.cliente_nome}</h3>
+                      {visualizandoPedido.cliente_cidade && (
+                        <p className="text-slate-500 text-[11px] mt-0.5">{visualizandoPedido.cliente_cidade}</p>
+                      )}
+                      {visualizandoPedido.cliente_documento && (
+                        <p className="text-slate-400 text-[10px] mt-0.5">Doc: {visualizandoPedido.cliente_documento}</p>
+                      )}
+                    </div>
+
+                    <div className="sm:text-right">
+                      <span className="text-slate-400 text-[10px] uppercase font-bold block">
+                        {visualizandoPedido.status === 'entregue' ? 'Data da Entrega' : 'Previsão Entrega'}
+                      </span>
+                      <span className="font-bold text-slate-800 text-xs">
+                        {visualizandoPedido.status === 'entregue' && visualizandoPedido.dataEntrega
+                          ? formatarData(visualizandoPedido.dataEntrega)
+                          : visualizandoPedido.dataPrevistaEntrega
+                            ? formatarData(visualizandoPedido.dataPrevistaEntrega)
+                            : 'Não definida'}
+                      </span>
+                      {visualizandoPedido.dataVencimento && (
+                        <div className="mt-1">
+                          <span className="text-slate-400 text-[10px] uppercase font-bold block">
+                            Vencimento
+                          </span>
+                          <span className="font-bold text-slate-800 text-xs">
+                            {formatarData(visualizandoPedido.dataVencimento)}
+                          </span>
+                        </div>
+                      )}
+                      {formaPagExibida && (
+                        <div className="mt-1">
+                          <span className="text-slate-400 text-[10px] uppercase font-bold block">
+                            Forma de Pagamento
+                          </span>
+                          <span className="font-bold text-slate-800 text-xs">
+                            {formaPagExibida}
+                            {!formaPagExibida?.match(/\dx/i) && (
+                              Number(numParcelasExibido) > 1
+                                ? ` (${numParcelasExibido}x de ${formatarMoeda(totalExibido / numParcelasExibido)})`
+                                : ' (À vista)'
+                            )}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Tabela de Produtos */}
+                <div className="space-y-2">
+                  <span className="text-xs font-bold uppercase text-slate-500 block">
+                    {orcAtivo ? `Produtos · ${orcAtivo.nome}` : isPropostaDrawer ? 'Produtos da Proposta' : 'Produtos do Pedido'}
+                  </span>
+                  <div className="rounded-2xl border border-slate-200/80 overflow-hidden">
+                    <table className="w-full text-left">
+                      <thead className="bg-slate-50 border-b border-slate-200 text-slate-400 font-bold uppercase text-[10px]">
+                        <tr>
+                          <th className="px-3.5 py-2.5">Item</th>
+                          <th className="px-3 py-2.5 text-center">Qtd</th>
+                          <th className="px-3 py-2.5 text-right">Preço Unit.</th>
+                          <th className="px-3.5 py-2.5 text-right">Total</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {itensExibidos.map((it, idx) => (
+                          <tr key={idx} className="hover:bg-slate-50/50">
+                            <td className="px-3.5 py-2.5 font-semibold text-slate-800">{it.produto_nome}</td>
+                            <td className="px-3 py-2.5 text-center tabular-nums font-bold">{it.quantidade}</td>
+                            <td className="px-3 py-2.5 text-right tabular-nums text-slate-600">
+                              {formatarMoeda(it.preco_unitario)}
+                            </td>
+                            <td className="px-3.5 py-2.5 text-right font-black tabular-nums text-slate-900">
+                              {formatarMoeda(it.total)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                      <tfoot className="bg-slate-50 border-t border-slate-200 font-bold text-slate-900">
+                        {freteExibido > 0 && (
+                          <>
+                            <tr>
+                              <td colSpan={3} className="px-3.5 py-1.5 text-right uppercase text-[11px] text-slate-500">
+                                Subtotal Itens:
+                              </td>
+                              <td className="px-3.5 py-1.5 text-right tabular-nums font-semibold text-slate-800">
+                                {formatarMoeda(subtotalExibido)}
+                              </td>
+                            </tr>
+                            <tr>
+                              <td colSpan={3} className="px-3.5 py-1.5 text-right uppercase text-[11px] text-slate-500">
+                                Frete:
+                              </td>
+                              <td className="px-3.5 py-1.5 text-right tabular-nums font-semibold text-slate-800">
+                                {formatarMoeda(freteExibido)}
+                              </td>
+                            </tr>
+                          </>
+                        )}
+                        <tr>
+                          <td colSpan={3} className="px-3.5 py-2.5 text-right uppercase text-xs">
+                            {orcAtivo ? `Total (${orcAtivo.nome}):` : 'Total:'}
                           </td>
-                          <td className="px-3.5 py-2.5 text-right font-black tabular-nums text-slate-900">
-                            {formatarMoeda(it.total)}
+                          <td className="px-3.5 py-2.5 text-right tabular-nums text-sm font-black text-slate-950">
+                            {formatarMoeda(totalExibido)}
                           </td>
                         </tr>
-                      ))}
-                    </tbody>
-                    <tfoot className="bg-slate-50 border-t border-slate-200 font-bold text-slate-900">
-                      {visualizandoPedido.frete !== undefined && visualizandoPedido.frete > 0 && (
-                        <>
-                          <tr>
-                            <td colSpan={3} className="px-3.5 py-1.5 text-right uppercase text-[11px] text-slate-500">
-                              Subtotal Itens:
-                            </td>
-                            <td className="px-3.5 py-1.5 text-right tabular-nums font-semibold text-slate-800">
-                              {formatarMoeda(visualizandoPedido.subtotal)}
-                            </td>
-                          </tr>
-                          <tr>
-                            <td colSpan={3} className="px-3.5 py-1.5 text-right uppercase text-[11px] text-slate-500">
-                              Frete:
-                            </td>
-                            <td className="px-3.5 py-1.5 text-right tabular-nums font-semibold text-slate-800">
-                              {formatarMoeda(visualizandoPedido.frete)}
-                            </td>
-                          </tr>
-                        </>
-                      )}
-                      <tr>
-                        <td colSpan={3} className="px-3.5 py-2.5 text-right uppercase text-xs">
-                          Total da Venda:
-                        </td>
-                        <td className="px-3.5 py-2.5 text-right tabular-nums text-sm font-black text-slate-950">
-                          {formatarMoeda(visualizandoPedido.total)}
-                        </td>
-                      </tr>
-                    </tfoot>
-                  </table>
+                      </tfoot>
+                    </table>
+                  </div>
                 </div>
+
+                {/* Box com os 3 Totais Comerciais */}
+                <div className="space-y-2">
+                  <span className="text-xs font-bold uppercase text-slate-500 block">
+                    Simulação Comercial das 3 Modalidades
+                  </span>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 p-4 rounded-2xl bg-slate-50/80 border border-slate-200/80 text-[11px]">
+                    <div>
+                      <span className="text-slate-400 uppercase font-bold block">1. Total sem Desconto</span>
+                      <strong className="text-slate-900 text-sm font-black block mt-0.5">
+                        {formatarMoeda(subtotalExibido)}
+                      </strong>
+                      <span className="text-[10px] text-slate-400">Preço de tabela integral</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 uppercase font-bold block">
+                        2. Até 5x ({desc5xExibido}% off)
+                      </span>
+                      <strong className="text-indigo-900 text-sm font-black block mt-0.5">
+                        {formatarMoeda(total5xExibido ?? subtotalExibido * (1 - desc5xExibido / 100))}
+                      </strong>
+                      <span className="text-[10px] text-indigo-700 font-semibold">
+                        5x de{' '}
+                        {formatarMoeda(
+                          (total5xExibido ?? subtotalExibido * (1 - desc5xExibido / 100)) / 5
+                        )}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 uppercase font-bold block">
+                        3. À Vista ({descVistaExibido}% off)
+                      </span>
+                      <strong className="text-emerald-900 text-sm font-black block mt-0.5">
+                        {formatarMoeda(totalVistaExibido ?? subtotalExibido * (1 - descVistaExibido / 100))}
+                      </strong>
+                      <span className="text-[10px] text-emerald-700 font-semibold">
+                        Economia:{' '}
+                        {formatarMoeda(
+                          subtotalExibido - (totalVistaExibido ?? subtotalExibido * (1 - descVistaExibido / 100))
+                        )}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Observações */}
+                {obsExibida && (
+                  <div className="rounded-2xl border border-slate-200/80 bg-slate-50/60 p-4">
+                    <span className="text-slate-400 font-bold uppercase block mb-1 text-[10px]">Observações / Notas</span>
+                    <p className="text-slate-700 whitespace-pre-line text-xs">{obsExibida}</p>
+                  </div>
+                )}
               </div>
 
-              {/* Box com os 3 Totais Comerciais (Imagem 03) */}
-              <div className="space-y-2">
-                <span className="text-xs font-bold uppercase text-slate-500 block">
-                  Simulação Comercial das 3 Modalidades
-                </span>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 p-4 rounded-2xl bg-slate-50/80 border border-slate-200/80 text-[11px]">
-                  <div>
-                    <span className="text-slate-400 uppercase font-bold block">1. Total sem Desconto</span>
-                    <strong className="text-slate-900 text-sm font-black block mt-0.5">
-                      {formatarMoeda(visualizandoPedido.subtotal)}
-                    </strong>
-                    <span className="text-[10px] text-slate-400">Preço de tabela integral</span>
-                  </div>
-                  <div>
-                    <span className="text-slate-400 uppercase font-bold block">
-                      2. Até 5x ({visualizandoPedido.desconto5xPercentual ?? 5}% off)
-                    </span>
-                    <strong className="text-indigo-900 text-sm font-black block mt-0.5">
-                      {formatarMoeda(
-                        visualizandoPedido.total5x ??
-                          visualizandoPedido.subtotal * (1 - (visualizandoPedido.desconto5xPercentual ?? 5) / 100)
-                      )}
-                    </strong>
-                    <span className="text-[10px] text-indigo-700 font-semibold">
-                      5x de{' '}
-                      {formatarMoeda(
-                        (visualizandoPedido.total5x ??
-                          visualizandoPedido.subtotal * (1 - (visualizandoPedido.desconto5xPercentual ?? 5) / 100)) / 5
-                      )}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-slate-400 uppercase font-bold block">
-                      3. À Vista ({visualizandoPedido.descontoVistaPercentual ?? 10}% off)
-                    </span>
-                    <strong className="text-emerald-900 text-sm font-black block mt-0.5">
-                      {formatarMoeda(
-                        visualizandoPedido.totalVista ??
-                          visualizandoPedido.subtotal * (1 - (visualizandoPedido.descontoVistaPercentual ?? 10) / 100)
-                      )}
-                    </strong>
-                    <span className="text-[10px] text-emerald-700 font-semibold">
-                      Economia:{' '}
-                      {formatarMoeda(
-                        visualizandoPedido.subtotal -
-                          (visualizandoPedido.totalVista ?? visualizandoPedido.subtotal * 0.9)
-                      )}
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              {/* Observações */}
-              {visualizandoPedido.observacao && (
-                <div className="rounded-2xl border border-slate-200/80 bg-slate-50/60 p-4">
-                  <span className="text-slate-400 font-bold uppercase block mb-1 text-[10px]">Observações / Notas</span>
-                  <p className="text-slate-700 whitespace-pre-line text-xs">{visualizandoPedido.observacao}</p>
-                </div>
-              )}
-            </div>
-
-            {/* ── RODAPÉ FIXO DO DRAWER COM TODAS AS AÇÕES (DUPLICAR, CANCELAR, ETC.) ── */}
-            <div className="p-4 sm:p-5 border-t border-slate-200 bg-slate-50/80 space-y-2.5 shrink-0">
-              {/* Linha 1 de Ações: Comunicação & Impressão */}
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const text = `📋 *PROPOSTA / PEDIDO DE VENDA ${formatarNumeroVendaExibicao(visualizandoPedido.numero)}*
+              {/* ── RODAPÉ FIXO DO DRAWER COM TODAS AS AÇÕES ── */}
+              <div className="p-4 sm:p-5 border-t border-slate-200 bg-slate-50/80 space-y-2.5 shrink-0">
+                {/* Linha 1 de Ações: Comunicação & Impressão */}
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const text = `📋 *${isPropostaDrawer ? 'PROPOSTA' : 'PEDIDO DE VENDA'} ${formatarNumeroVendaExibicao(visualizandoPedido.numero)}*${orcAtivo ? ` (${orcAtivo.nome})` : ''}
 Cliente: ${visualizandoPedido.cliente_nome}
-Total: ${formatarMoeda(visualizandoPedido.total)}
-Condição: ${visualizandoPedido.formaPagamento} (${visualizandoPedido.numeroParcelas}x)
+Total: ${formatarMoeda(totalExibido)}
+Condição: ${formaPagExibida} (${numParcelasExibido}x)
 Opções de Pagamento:
-1. Sem desconto: ${formatarMoeda(visualizandoPedido.subtotal)}
-2. Em até 5x: ${formatarMoeda(visualizandoPedido.total5x ?? visualizandoPedido.subtotal * 0.95)}
-3. À vista com desconto: ${formatarMoeda(visualizandoPedido.totalVista ?? visualizandoPedido.subtotal * 0.9)}`
-                    const url =
-                      buildWhatsappUrlWithText('', text) ||
-                      `https://api.whatsapp.com/send?text=${encodeURIComponent(text)}`
-                    window.open(url, '_blank')
-                  }}
-                  className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-bold text-white shadow-xs hover:bg-emerald-700 transition cursor-pointer"
-                >
-                  <MessageCircle size={15} /> WhatsApp
-                </button>
+1. Sem desconto: ${formatarMoeda(subtotalExibido)}
+2. Em até 5x: ${formatarMoeda(total5xExibido ?? subtotalExibido * (1 - desc5xExibido / 100))}
+3. À vista com desconto: ${formatarMoeda(totalVistaExibido ?? subtotalExibido * (1 - descVistaExibido / 100))}`
+                      const url =
+                        buildWhatsappUrlWithText('', text) ||
+                        `https://api.whatsapp.com/send?text=${encodeURIComponent(text)}`
+                      window.open(url, '_blank')
+                    }}
+                    className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-bold text-white shadow-xs hover:bg-emerald-700 transition cursor-pointer"
+                  >
+                    <MessageCircle size={15} /> WhatsApp
+                  </button>
 
-                <button
-                  type="button"
-                  onClick={() => window.print()}
-                  className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 shadow-2xs hover:bg-slate-50 transition cursor-pointer"
-                >
-                  <Printer size={15} /> Imprimir
-                </button>
-
-                {/* Duplicar Orçamento / Pedido (Requisito Imagem 03) */}
-                <button
-                  type="button"
-                  onClick={() => handleDuplicarPedido(visualizandoPedido)}
-                  className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-bold text-indigo-700 shadow-2xs hover:bg-indigo-100 transition cursor-pointer"
-                  title="Duplicar este orçamento como uma nova proposta"
-                >
-                  <Copy size={15} /> Duplicar
-                </button>
-              </div>
-
-              {/* Linha 2 de Ações: Status & Edição */}
-              <div className="flex flex-wrap items-center gap-2">
-                {/* Editar */}
-                {(visualizandoPedido.status === 'proposta' || visualizandoPedido.status === 'aprovado' || visualizandoPedido.status === 'cancelado') && (
                   <button
                     type="button"
-                    onClick={() => handleEditarPedido(visualizandoPedido)}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 transition cursor-pointer shadow-2xs"
+                    onClick={() => window.print()}
+                    className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 shadow-2xs hover:bg-slate-50 transition cursor-pointer"
                   >
-                    <Edit3 size={15} className="text-indigo-600" />
-                    Editar
+                    <Printer size={15} /> Imprimir
                   </button>
-                )}
 
-                {/* Aprovar Proposta */}
-                {visualizandoPedido.status === 'proposta' && (
                   <button
                     type="button"
-                    onClick={() => void handleAprovar(visualizandoPedido.id)}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-bold uppercase tracking-wider text-white hover:bg-emerald-700 transition cursor-pointer shadow-xs"
+                    onClick={() => handleDuplicarPedido(visualizandoPedido)}
+                    className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-bold text-indigo-700 shadow-2xs hover:bg-indigo-100 transition cursor-pointer"
+                    title="Duplicar como uma nova proposta"
                   >
-                    <CheckCircle size={15} />
-                    Aprovar
+                    <Copy size={15} /> Duplicar
                   </button>
-                )}
+                </div>
 
-                {/* Faturar */}
-                {visualizandoPedido.status === 'aprovado' && (
+                {/* Linha 2 de Ações: Status & Edição */}
+                <div className="flex flex-wrap items-center gap-2">
+                  {/* Editar */}
+                  {(visualizandoPedido.status === 'proposta' || visualizandoPedido.status === 'aprovado' || visualizandoPedido.status === 'cancelado') && (
+                    <button
+                      type="button"
+                      onClick={() => handleEditarPedido(visualizandoPedido)}
+                      className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 transition cursor-pointer shadow-2xs"
+                    >
+                      <Edit3 size={15} className="text-indigo-600" />
+                      Editar
+                    </button>
+                  )}
+
+                  {/* Confirmar Proposta -> vai para Pedidos de Venda */}
+                  {visualizandoPedido.status === 'proposta' && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleConfirmarOrcamentoDaProposta(
+                          visualizandoPedido.id,
+                          orcAtivo ? orcAtivo.id : drawerOrcs[0]?.id || visualizandoPedido.id
+                        )
+                      }
+                      className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-bold uppercase tracking-wider text-white hover:bg-emerald-700 transition cursor-pointer shadow-xs"
+                    >
+                      <CheckCircle size={15} />
+                      {hasMultiOrcs && orcAtivo ? `Confirmar ${orcAtivo.nome}` : 'Confirmar Pedido'}
+                    </button>
+                  )}
+
+                  {/* Faturar */}
+                  {visualizandoPedido.status === 'aprovado' && (
+                    <button
+                      type="button"
+                      onClick={() => void handleFaturar(visualizandoPedido.id)}
+                      className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-purple-600 px-3.5 py-2 text-xs font-bold uppercase tracking-wider text-white hover:bg-purple-700 transition cursor-pointer shadow-xs"
+                    >
+                      <DollarSign size={15} />
+                      Faturar
+                    </button>
+                  )}
+
+                  {/* Confirmar Entrega */}
+                  {visualizandoPedido.status === 'faturado' && (
+                    <button
+                      type="button"
+                      onClick={() => handleAbrirModalEntrega(visualizandoPedido)}
+                      className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-bold uppercase tracking-wider text-white hover:bg-blue-700 transition cursor-pointer shadow-xs"
+                    >
+                      <Truck size={15} />
+                      Entregar
+                    </button>
+                  )}
+
+                  {/* Cancelar */}
+                  {visualizandoPedido.status !== 'cancelado' && visualizandoPedido.status !== 'entregue' && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCancelar(visualizandoPedido.id)}
+                      className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-bold text-rose-700 hover:bg-rose-100 transition cursor-pointer"
+                    >
+                      <XCircle size={15} />
+                      Cancelar
+                    </button>
+                  )}
+
+                  {/* Reabrir se Cancelado */}
+                  {visualizandoPedido.status === 'cancelado' && (
+                    <button
+                      type="button"
+                      onClick={() => void handleReabrir(visualizandoPedido.id)}
+                      className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-700 hover:bg-amber-100 transition cursor-pointer"
+                    >
+                      <RotateCcw size={15} />
+                      Reabrir
+                    </button>
+                  )}
+
+                  {/* Excluir Definitivamente se Cancelado */}
+                  {visualizandoPedido.status === 'cancelado' && (
+                    <button
+                      type="button"
+                      onClick={() => void handleExcluir(visualizandoPedido.id)}
+                      className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-rose-600 px-3 py-2 text-xs font-bold text-white hover:bg-rose-700 transition cursor-pointer shadow-xs"
+                      title="Excluir definitivamente do sistema"
+                    >
+                      <Trash2 size={15} />
+                      Excluir
+                    </button>
+                  )}
+
                   <button
                     type="button"
-                    onClick={() => void handleFaturar(visualizandoPedido.id)}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-purple-600 px-3.5 py-2 text-xs font-bold uppercase tracking-wider text-white hover:bg-purple-700 transition cursor-pointer shadow-xs"
+                    onClick={() => setVisualizandoPedido(null)}
+                    className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
                   >
-                    <DollarSign size={15} />
-                    Faturar
+                    Fechar
                   </button>
-                )}
-
-                {/* Confirmar Entrega */}
-                {visualizandoPedido.status === 'faturado' && (
-                  <button
-                    type="button"
-                    onClick={() => handleAbrirModalEntrega(visualizandoPedido)}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-bold uppercase tracking-wider text-white hover:bg-blue-700 transition cursor-pointer shadow-xs"
-                  >
-                    <Truck size={15} />
-                    Entregar
-                  </button>
-                )}
-
-                {/* Cancelar (Requisito Imagem 03) */}
-                {visualizandoPedido.status !== 'cancelado' && visualizandoPedido.status !== 'entregue' && (
-                  <button
-                    type="button"
-                    onClick={() => void handleCancelar(visualizandoPedido.id)}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-bold text-rose-700 hover:bg-rose-100 transition cursor-pointer"
-                  >
-                    <XCircle size={15} />
-                    Cancelar
-                  </button>
-                )}
-
-                {/* Reabrir se Cancelado */}
-                {visualizandoPedido.status === 'cancelado' && (
-                  <button
-                    type="button"
-                    onClick={() => void handleReabrir(visualizandoPedido.id)}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-700 hover:bg-amber-100 transition cursor-pointer"
-                  >
-                    <RotateCcw size={15} />
-                    Reabrir
-                  </button>
-                )}
-
-                {/* Excluir Definitivamente se Cancelado */}
-                {visualizandoPedido.status === 'cancelado' && (
-                  <button
-                    type="button"
-                    onClick={() => void handleExcluir(visualizandoPedido.id)}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-rose-600 px-3 py-2 text-xs font-bold text-white hover:bg-rose-700 transition cursor-pointer shadow-xs"
-                    title="Excluir este pedido cancelado definitivamente do sistema"
-                  >
-                    <Trash2 size={15} />
-                    Excluir
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => setVisualizandoPedido(null)}
-                  className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                >
-                  Fechar
-                </button>
+                </div>
               </div>
             </div>
-          </div>
-        </>
-      )}
+          </>
+        )
+      })()}
 
       {/* MODAL CONFIRMAÇÃO DE ENTREGA & CRIAÇÃO DE TAREFAS NO CRM (D+3 e D+10) */}
       {isModalEntregaOpen && pedidoParaEntrega && (

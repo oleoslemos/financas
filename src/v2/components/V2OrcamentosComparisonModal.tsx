@@ -13,7 +13,13 @@ import {
   Check,
   Package,
 } from 'lucide-react'
-import { PedidoVenda, PedidoVendaItem } from '../services/v2PedidoVendasService'
+import {
+  OrcamentoProposta,
+  PedidoVenda,
+  PedidoVendaItem,
+  StatusVenda,
+  getOrcamentosDaProposta,
+} from '../services/v2PedidoVendasService'
 import { formatarMoeda } from '../../modules/lib/money'
 import { formatarData } from '../../modules/lib/datas'
 import { buildWhatsappUrlWithText } from '../../lib/whatsapp'
@@ -22,18 +28,48 @@ import { formatarNumeroVendaExibicao } from '../pages/V2PedidoVendasPage'
 type Props = {
   isOpen: boolean
   onClose: () => void
-  propostas: PedidoVenda[]
+  // Modo 1 (legado/multi-propostas): comparar registros PedidoVenda selecionados na lista
+  propostas?: PedidoVenda[]
   selectedIds?: string[]
   initialAId?: string | null
   initialBId?: string | null
   onAprovarProposta?: (id: string, cancelIds?: string[]) => Promise<void>
+  // Modo 2 (novo): comparar múltiplos orçamentos dentro de uma única Proposta
+  propostaAlvo?: PedidoVenda | null
+  orcamentosPreview?: OrcamentoProposta[]
+  clientePreviewNome?: string
+  clientePreviewCidade?: string
+  dataPreviewEmissao?: string
+  numeroPreview?: string
+  onConfirmarOrcamento?: (propostaId: string, orcamentoId: string) => Promise<void>
+}
+
+type OpcaoComparada = {
+  id: string
+  tituloOpcao: string
+  subtituloCodigo: string
+  tabelaPrecoNome?: string
+  dataEmissao: string
+  cliente_nome: string
+  cliente_cidade?: string
+  formaPagamento: string
+  numeroParcelas: number
+  subtotal: number
+  total: number
+  desconto5xPercentual?: number
+  total5x?: number
+  descontoVistaPercentual?: number
+  totalVista?: number
+  itens: PedidoVendaItem[]
+  status: StatusVenda
+  isOrcamentoInterno: boolean
 }
 
 function normalizeKey(str: string) {
   return str.trim().toLowerCase().replace(/\s+/g, ' ')
 }
 
-// Cores temáticas para cada opção de proposta (até 5 opções)
+// Cores temáticas para cada opção de orçamento
 const OPCAO_TEMAS = [
   {
     nome: 'Opção 1',
@@ -90,81 +126,166 @@ const OPCAO_TEMAS = [
 export function V2OrcamentosComparisonModal({
   isOpen,
   onClose,
-  propostas,
+  propostas = [],
   selectedIds,
   initialAId,
   initialBId,
   onAprovarProposta,
+  propostaAlvo,
+  orcamentosPreview,
+  clientePreviewNome,
+  clientePreviewCidade,
+  dataPreviewEmissao,
+  numeroPreview,
+  onConfirmarOrcamento,
 }: Props) {
-  // Controle de visibilidade dos valores dos itens (por padrão false = ocultar todos os valores unitários e totais dos itens, mantendo somente o valor total do orçamento)
+  // Controle de visibilidade dos valores dos itens (por padrão false = ocultar valores unitários e totais dos itens)
   const [mostrarValoresDosItens, setMostrarValoresDosItens] = useState(false)
   const [copiedNotification, setCopiedNotification] = useState(false)
   const [opcaoAtivaMobile, setOpcaoAtivaMobile] = useState<'todas' | string>('todas')
 
-  // Lista das propostas que estão sendo comparadas (até 5)
-  const propostasComparadas = useMemo(() => {
+  const isModoPropostaUnica = Boolean(propostaAlvo || (orcamentosPreview && orcamentosPreview.length > 0))
+
+  // Lista normalizada das opções comparadas
+  const opcoesComparadas: OpcaoComparada[] = useMemo(() => {
     if (!isOpen) return []
 
-    // 1. Se selectedIds foi fornecido com múltiplos itens (ex: 3, 4 ou 5)
+    // Modo 2: Orçamentos dentro de uma única Proposta (salva ou em edição no formulário)
+    if (propostaAlvo) {
+      const orcs = getOrcamentosDaProposta(propostaAlvo)
+      return orcs.map((orc, idx) => ({
+        id: orc.id,
+        tituloOpcao: orc.nome?.trim() || `Orçamento ${idx + 1}`,
+        subtituloCodigo: formatarNumeroVendaExibicao(propostaAlvo.numero),
+        tabelaPrecoNome: orc.tabela_preco_nome,
+        dataEmissao: propostaAlvo.dataEmissao,
+        cliente_nome: propostaAlvo.cliente_nome,
+        cliente_cidade: propostaAlvo.cliente_cidade,
+        formaPagamento: orc.formaPagamento || propostaAlvo.formaPagamento || 'Boleto',
+        numeroParcelas: Math.max(1, orc.numeroParcelas || 1),
+        subtotal: Number(orc.subtotal) || 0,
+        total: Number(orc.total) || 0,
+        desconto5xPercentual: orc.desconto5xPercentual,
+        total5x: orc.total5x,
+        descontoVistaPercentual: orc.descontoVistaPercentual,
+        totalVista: orc.totalVista,
+        itens: orc.itens || [],
+        status: propostaAlvo.status,
+        isOrcamentoInterno: true,
+      }))
+    }
+
+    if (orcamentosPreview && orcamentosPreview.length > 0) {
+      return orcamentosPreview.map((orc, idx) => ({
+        id: orc.id,
+        tituloOpcao: orc.nome?.trim() || `Orçamento ${idx + 1}`,
+        subtituloCodigo: numeroPreview ? formatarNumeroVendaExibicao(numeroPreview) : 'Rascunho',
+        tabelaPrecoNome: orc.tabela_preco_nome,
+        dataEmissao: dataPreviewEmissao || new Date().toISOString().split('T')[0],
+        cliente_nome: clientePreviewNome || 'Cliente não informado',
+        cliente_cidade: clientePreviewCidade,
+        formaPagamento: orc.formaPagamento || 'Boleto',
+        numeroParcelas: Math.max(1, orc.numeroParcelas || 1),
+        subtotal: Number(orc.subtotal) || 0,
+        total: Number(orc.total) || 0,
+        desconto5xPercentual: orc.desconto5xPercentual,
+        total5x: orc.total5x,
+        descontoVistaPercentual: orc.descontoVistaPercentual,
+        totalVista: orc.totalVista,
+        itens: orc.itens || [],
+        status: 'proposta',
+        isOrcamentoInterno: true,
+      }))
+    }
+
+    // Modo 1 (multi-propostas): se selectedIds foi fornecido
+    let selecionadas: PedidoVenda[] = []
     if (selectedIds && selectedIds.length > 0) {
-      const encontradas = selectedIds
+      selecionadas = selectedIds
         .map((id) => propostas.find((p) => p.id === id))
         .filter((p): p is PedidoVenda => Boolean(p))
-
-      if (encontradas.length > 0) {
-        return encontradas.slice(0, 5)
+        .slice(0, 5)
+    } else {
+      const idsFallback = [initialAId, initialBId].filter(Boolean) as string[]
+      if (idsFallback.length > 0) {
+        selecionadas = idsFallback
+          .map((id) => propostas.find((p) => p.id === id))
+          .filter((p): p is PedidoVenda => Boolean(p))
+      } else {
+        selecionadas = propostas.slice(0, 2)
       }
     }
 
-    // 2. Fallback para initialAId e initialBId
-    const idsFallback = [initialAId, initialBId].filter(Boolean) as string[]
-    if (idsFallback.length > 0) {
-      const encontradas = idsFallback
-        .map((id) => propostas.find((p) => p.id === id))
-        .filter((p): p is PedidoVenda => Boolean(p))
-      if (encontradas.length > 0) return encontradas
-    }
+    return selecionadas.map((prop, idx) => ({
+      id: prop.id,
+      tituloOpcao: `Opção ${idx + 1}`,
+      subtituloCodigo: formatarNumeroVendaExibicao(prop.numero),
+      tabelaPrecoNome: prop.tabela_preco_nome,
+      dataEmissao: prop.dataEmissao,
+      cliente_nome: prop.cliente_nome,
+      cliente_cidade: prop.cliente_cidade,
+      formaPagamento: prop.formaPagamento || 'Boleto',
+      numeroParcelas: Math.max(1, prop.numeroParcelas || 1),
+      subtotal: Number(prop.subtotal) || 0,
+      total: Number(prop.total) || 0,
+      desconto5xPercentual: prop.desconto5xPercentual,
+      total5x: prop.total5x,
+      descontoVistaPercentual: prop.descontoVistaPercentual,
+      totalVista: prop.totalVista,
+      itens: prop.itens || [],
+      status: prop.status,
+      isOrcamentoInterno: false,
+    }))
+  }, [
+    isOpen,
+    propostaAlvo,
+    orcamentosPreview,
+    clientePreviewNome,
+    clientePreviewCidade,
+    dataPreviewEmissao,
+    numeroPreview,
+    propostas,
+    selectedIds,
+    initialAId,
+    initialBId,
+  ])
 
-    // 3. Fallback para as duas primeiras propostas
-    return propostas.slice(0, 2)
-  }, [isOpen, selectedIds, initialAId, initialBId, propostas])
-
-  // Produtos unificados presentes em todas as propostas comparadas
+  // Produtos unificados presentes em todas as opções comparadas
   const produtosComparados = useMemo(() => {
     const map = new Map<
       string,
       {
         description: string
-        itensPorProposta: Record<string, PedidoVendaItem | null>
+        itensPorOpcao: Record<string, PedidoVendaItem | null>
       }
     >()
 
-    for (const prop of propostasComparadas) {
-      if (!prop.itens) continue
-      for (const it of prop.itens) {
+    for (const op of opcoesComparadas) {
+      if (!op.itens) continue
+      for (const it of op.itens) {
         const key = normalizeKey(it.produto_nome || it.produto_id)
         if (!map.has(key)) {
           const inicialItens: Record<string, PedidoVendaItem | null> = {}
-          for (const p of propostasComparadas) {
+          for (const p of opcoesComparadas) {
             inicialItens[p.id] = null
           }
           map.set(key, {
             description: it.produto_nome,
-            itensPorProposta: inicialItens,
+            itensPorOpcao: inicialItens,
           })
         }
-        map.get(key)!.itensPorProposta[prop.id] = it
+        map.get(key)!.itensPorOpcao[op.id] = it
       }
     }
 
     return Array.from(map.values())
-  }, [propostasComparadas])
+  }, [opcoesComparadas])
 
   // Análise financeira dos totais (menor e maior valor)
   const analiseFinanceira = useMemo(() => {
-    if (propostasComparadas.length < 2) return null
+    if (opcoesComparadas.length < 2) return null
 
-    const ordenadasPorValor = [...propostasComparadas].sort((a, b) => (a.total || 0) - (b.total || 0))
+    const ordenadasPorValor = [...opcoesComparadas].sort((a, b) => (a.total || 0) - (b.total || 0))
     const maisEconomica = ordenadasPorValor[0]
     const maiorValor = ordenadasPorValor[ordenadasPorValor.length - 1]
 
@@ -178,22 +299,20 @@ export function V2OrcamentosComparisonModal({
       percEconomia,
       todasMesmoValor: diff === 0,
     }
-  }, [propostasComparadas])
+  }, [opcoesComparadas])
 
   // Gerar texto formatado do comparativo para WhatsApp e Copiar
   const generateSummaryText = () => {
-    if (propostasComparadas.length === 0) return ''
+    if (opcoesComparadas.length === 0) return ''
 
-    const clienteNome = propostasComparadas[0].cliente_nome || 'Cliente'
-    const blocosPropostas = propostasComparadas
-      .map((prop, idx) => {
-        const tema = OPCAO_TEMAS[idx] || OPCAO_TEMAS[0]
-        const numFormatado = formatarNumeroVendaExibicao(prop.numero)
-        const parcelas = Math.max(1, prop.numeroParcelas || 1)
-        const valorParcela = prop.total / parcelas
-        const payStr = `${prop.formaPagamento || 'Boleto'} (${parcelas}x de ${formatarMoeda(valorParcela)})`
+    const clienteNome = opcoesComparadas[0].cliente_nome || 'Cliente'
+    const blocos = opcoesComparadas
+      .map((op) => {
+        const parcelas = Math.max(1, op.numeroParcelas || 1)
+        const valorParcela = op.total / parcelas
+        const payStr = `${op.formaPagamento || 'Boleto'} (${parcelas}x de ${formatarMoeda(valorParcela)})`
 
-        const linhasItens = (prop.itens || [])
+        const linhasItens = (op.itens || [])
           .map((it) => {
             if (mostrarValoresDosItens) {
               return `  • ${it.quantidade}x ${it.produto_nome} (${formatarMoeda(it.preco_unitario)}/un) = ${formatarMoeda(it.total)}`
@@ -203,14 +322,14 @@ export function V2OrcamentosComparisonModal({
           .join('\n')
 
         let condicoesTexto = ''
-        if (prop.totalVista || prop.total5x) {
-          condicoesTexto = `\n  💵 À vista: ${formatarMoeda(prop.totalVista ?? prop.total * 0.9)}\n  💳 Até 5x: ${formatarMoeda(prop.total5x ?? prop.total * 0.95)}`
+        if (op.totalVista || op.total5x) {
+          condicoesTexto = `\n  💵 À vista: ${formatarMoeda(op.totalVista ?? op.total * 0.9)}\n  💳 Até 5x: ${formatarMoeda(op.total5x ?? op.total * 0.95)}`
         }
 
         return `────────────────────────────
-*${tema.nome.toUpperCase()} (${numFormatado})*
+*${op.tituloOpcao.toUpperCase()} (${op.subtituloCodigo})*
 ${linhasItens || '  • Nenhum item detalhado'}
-💰 *Valor Total:* ${formatarMoeda(prop.total)}
+💰 *Valor Total:* ${formatarMoeda(op.total)}
 💳 *Condição:* ${payStr}${condicoesTexto}`
       })
       .join('\n\n')
@@ -220,20 +339,18 @@ ${linhasItens || '  • Nenhum item detalhado'}
       if (analiseFinanceira.todasMesmoValor) {
         destaqueEconomia = '\n⚖️ Todas as opções possuem o mesmo valor total.'
       } else {
-        const idxEco = propostasComparadas.findIndex((p) => p.id === analiseFinanceira.maisEconomica.id)
-        const nomeEco = OPCAO_TEMAS[idxEco]?.nome || 'A opção selecionada'
-        destaqueEconomia = `\n💡 *${nomeEco} (${formatarNumeroVendaExibicao(analiseFinanceira.maisEconomica.numero)})* é a mais econômica, economizando *${formatarMoeda(analiseFinanceira.diff)}* (-${analiseFinanceira.percEconomia.toFixed(1)}%).`
+        destaqueEconomia = `\n💡 *${analiseFinanceira.maisEconomica.tituloOpcao}* é a mais econômica, economizando *${formatarMoeda(analiseFinanceira.diff)}* (-${analiseFinanceira.percEconomia.toFixed(1)}%).`
       }
     }
 
     return `📊 *COMPARATIVO DE ORÇAMENTOS - BEM AVIV*
 Olá! Segue o comparativo das opções comerciais preparadas para *${clienteNome}*:
 
-${blocosPropostas}
+${blocos}
 
 ────────────────────────────${destaqueEconomia}
 
-Estamos à disposição para aprovar sua opção de preferência!`
+Estamos à disposição para confirmar sua opção de preferência!`
   }
 
   const handleCopySummary = async () => {
@@ -259,21 +376,30 @@ Estamos à disposição para aprovar sua opção de preferência!`
     window.print()
   }
 
-  const handleAprovarOpcao = async (prop: PedidoVenda) => {
+  const handleConfirmarOpcao = async (op: OpcaoComparada) => {
+    if (op.isOrcamentoInterno) {
+      if (propostaAlvo && onConfirmarOrcamento) {
+        await onConfirmarOrcamento(propostaAlvo.id, op.id)
+      }
+      return
+    }
     if (!onAprovarProposta) return
-    const cancelIds = propostasComparadas
-      .filter((p) => p.id !== prop.id && p.status === 'proposta')
+    const cancelIds = opcoesComparadas
+      .filter((p) => p.id !== op.id && p.status === 'proposta')
       .map((p) => p.id)
-    await onAprovarProposta(prop.id, cancelIds)
+    await onAprovarProposta(op.id, cancelIds)
   }
 
   if (!isOpen) return null
 
-  // Filtro de exibição para celulares quando o usuário escolhe uma aba específica
-  const propostasFiltradasMobile =
+  const opcoesFiltradasMobile =
     opcaoAtivaMobile === 'todas'
-      ? propostasComparadas
-      : propostasComparadas.filter((p) => p.id === opcaoAtivaMobile)
+      ? opcoesComparadas
+      : opcoesComparadas.filter((p) => p.id === opcaoAtivaMobile)
+
+  const podeConfirmar =
+    (isModoPropostaUnica && Boolean(propostaAlvo && onConfirmarOrcamento)) ||
+    (!isModoPropostaUnica && Boolean(onAprovarProposta))
 
   return (
     <div
@@ -293,17 +419,19 @@ Estamos à disposição para aprovar sua opção de preferência!`
               <h2 className="text-sm sm:text-lg font-black text-slate-900 tracking-tight flex items-center gap-1.5 sm:gap-2">
                 Comparativo de Orçamentos
                 <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[11px] sm:text-xs font-bold text-indigo-700">
-                  {propostasComparadas.length} Opções
+                  {opcoesComparadas.length} {opcoesComparadas.length === 1 ? 'Opção' : 'Opções'}
                 </span>
               </h2>
               <p className="text-[11px] sm:text-xs text-slate-500 font-medium truncate max-w-[260px] sm:max-w-none">
-                Cliente: <strong className="text-slate-800">{propostasComparadas[0]?.cliente_nome || '—'}</strong>
+                Cliente: <strong className="text-slate-800">{opcoesComparadas[0]?.cliente_nome || '—'}</strong>
+                {propostaAlvo?.numero && (
+                  <span className="ml-2 text-slate-400">· Proposta {formatarNumeroVendaExibicao(propostaAlvo.numero)}</span>
+                )}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2 justify-between sm:justify-end">
-            {/* Botão de Alternância de Visibilidade dos Valores dos Itens (Oculto por Padrão) */}
             <button
               type="button"
               onClick={() => setMostrarValoresDosItens(!mostrarValoresDosItens)}
@@ -339,15 +467,15 @@ Estamos à disposição para aprovar sua opção de preferência!`
 
         {/* ── ÁREA DE CONTEÚDO COM SCROLL RESPONSIVO ── */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">
-          {propostasComparadas.length === 0 ? (
+          {opcoesComparadas.length === 0 ? (
             <div className="py-16 text-center text-slate-400">
               <Scale size={36} className="mx-auto text-slate-300 mb-2" />
               <p className="text-sm font-bold">Nenhum orçamento selecionado para comparação.</p>
             </div>
           ) : (
             <>
-              {/* ── ABAS DE NAVEGAÇÃO RÁPIDA EM CELULARES (SMARTPHONES) ── */}
-              {propostasComparadas.length > 1 && (
+              {/* ── ABAS DE NAVEGAÇÃO RÁPIDA EM CELULARES ── */}
+              {opcoesComparadas.length > 1 && (
                 <div className="flex sm:hidden items-center gap-1.5 overflow-x-auto pb-1 -mt-2 scrollbar-none">
                   <button
                     type="button"
@@ -358,51 +486,52 @@ Estamos à disposição para aprovar sua opção de preferência!`
                         : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                     }`}
                   >
-                    Todas ({propostasComparadas.length})
+                    Todas ({opcoesComparadas.length})
                   </button>
-                  {propostasComparadas.map((prop, idx) => {
-                    const tema = OPCAO_TEMAS[idx] || OPCAO_TEMAS[0]
-                    const isAtiva = opcaoAtivaMobile === prop.id
+                  {opcoesComparadas.map((op, idx) => {
+                    const tema = OPCAO_TEMAS[idx % OPCAO_TEMAS.length]
+                    const isAtiva = opcaoAtivaMobile === op.id
                     return (
                       <button
-                        key={prop.id}
+                        key={op.id}
                         type="button"
-                        onClick={() => setOpcaoAtivaMobile(prop.id)}
+                        onClick={() => setOpcaoAtivaMobile(op.id)}
                         className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition cursor-pointer ${
                           isAtiva
                             ? `${tema.btnBg} text-white shadow-xs`
                             : `${tema.badgeBg} hover:opacity-85`
                         }`}
                       >
-                        {tema.nome}
+                        {op.tituloOpcao}
                       </button>
                     )
                   })}
                 </div>
               )}
 
-              {/* ── CARDS DAS PROPOSTAS COMPARADAS ── */}
+              {/* ── CARDS DAS OPÇÕES COMPARADAS ── */}
               <div
                 className={`grid gap-4 ${
-                  propostasComparadas.length === 2
+                  opcoesComparadas.length <= 2
                     ? 'grid-cols-1 md:grid-cols-2'
-                    : propostasComparadas.length === 3
+                    : opcoesComparadas.length === 3
                     ? 'grid-cols-1 md:grid-cols-3'
-                    : propostasComparadas.length === 4
+                    : opcoesComparadas.length === 4
                     ? 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-4'
                     : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5'
                 }`}
               >
-                {propostasFiltradasMobile.map((prop) => {
-                  const idxOriginal = propostasComparadas.findIndex((p) => p.id === prop.id)
-                  const tema = OPCAO_TEMAS[idxOriginal] || OPCAO_TEMAS[0]
-                  const parcelas = Math.max(1, prop.numeroParcelas || 1)
-                  const valorParcela = prop.total / parcelas
-                  const numFormatado = formatarNumeroVendaExibicao(prop.numero)
+                {opcoesFiltradasMobile.map((op) => {
+                  const idxOriginal = opcoesComparadas.findIndex((p) => p.id === op.id)
+                  const tema = OPCAO_TEMAS[idxOriginal % OPCAO_TEMAS.length]
+                  const parcelas = Math.max(1, op.numeroParcelas || 1)
+                  const valorParcela = op.total / parcelas
+                  const isAprovadoEste =
+                    propostaAlvo?.orcamento_aprovado_id && propostaAlvo.orcamento_aprovado_id === op.id
 
                   return (
                     <div
-                      key={prop.id}
+                      key={op.id}
                       className={`relative rounded-3xl border-2 ${tema.border} bg-white p-4 sm:p-5 shadow-xs flex flex-col justify-between space-y-4 transition-all`}
                     >
                       {/* Header do Card */}
@@ -411,23 +540,28 @@ Estamos à disposição para aprovar sua opção de preferência!`
                           <span
                             className={`text-xs font-black uppercase tracking-wider px-2.5 py-0.5 rounded-lg ${tema.badgeBg}`}
                           >
-                            {tema.nome}
+                            {op.tituloOpcao}
                           </span>
                           <span className="text-[11px] font-bold text-slate-400">
-                            {formatarData(prop.dataEmissao)}
+                            {formatarData(op.dataEmissao)}
                           </span>
                         </div>
 
                         <div>
                           <h3 className="text-lg sm:text-xl font-black text-slate-900 tracking-tight tabular-nums">
-                            {numFormatado}
+                            {op.subtituloCodigo}
                           </h3>
                           <p className="text-xs font-bold text-slate-700 truncate mt-0.5">
-                            {prop.cliente_nome}
+                            {op.cliente_nome}
                           </p>
-                          {prop.cliente_cidade && (
+                          {op.tabelaPrecoNome && (
+                            <p className="text-[11px] text-slate-500 font-medium truncate mt-0.5">
+                              Tabela: {op.tabelaPrecoNome}
+                            </p>
+                          )}
+                          {op.cliente_cidade && (
                             <p className="text-[11px] text-slate-400 mt-0.5">
-                              {prop.cliente_cidade}
+                              {op.cliente_cidade}
                             </p>
                           )}
                         </div>
@@ -438,14 +572,14 @@ Estamos à disposição para aprovar sua opção de preferência!`
                             Valor Total Oficial
                           </span>
                           <span className={`text-xl sm:text-2xl font-black ${tema.textColor} tabular-nums block mt-0.5`}>
-                            {formatarMoeda(prop.total)}
+                            {formatarMoeda(op.total)}
                           </span>
                           <span className="text-[11px] text-slate-500 font-semibold mt-0.5 block truncate">
-                            {prop.formaPagamento} ({parcelas}x de {formatarMoeda(valorParcela)})
+                            {op.formaPagamento} ({parcelas}x de {formatarMoeda(valorParcela)})
                           </span>
                         </div>
 
-                        {/* ── ESTRUTURA DA VISUALIZAÇÃO DO PEDIDO DE VENDA: SIMULAÇÃO DAS 3 MODALIDADES ── */}
+                        {/* Simulação das 3 Modalidades */}
                         <div className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3 space-y-2 text-xs">
                           <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">
                             Condições Comerciais
@@ -454,38 +588,40 @@ Estamos à disposição para aprovar sua opção de preferência!`
                             <div className="flex items-center justify-between text-slate-600">
                               <span>1. Sem desconto:</span>
                               <strong className="text-slate-900 font-bold tabular-nums">
-                                {formatarMoeda(prop.subtotal || prop.total)}
+                                {formatarMoeda(op.subtotal || op.total)}
                               </strong>
                             </div>
                             <div className="flex items-center justify-between text-slate-600">
-                              <span>2. Até 5x ({prop.desconto5xPercentual ?? 5}%):</span>
+                              <span>2. Até 5x ({op.desconto5xPercentual ?? 5}%):</span>
                               <strong className="text-indigo-700 font-black tabular-nums">
-                                {formatarMoeda(prop.total5x ?? (prop.subtotal || prop.total) * 0.95)}
+                                {formatarMoeda(op.total5x ?? (op.subtotal || op.total) * 0.95)}
                               </strong>
                             </div>
                             <div className="flex items-center justify-between text-slate-600">
-                              <span>3. À vista ({prop.descontoVistaPercentual ?? 10}%):</span>
+                              <span>3. À vista ({op.descontoVistaPercentual ?? 10}%):</span>
                               <strong className="text-emerald-700 font-black tabular-nums">
-                                {formatarMoeda(prop.totalVista ?? (prop.subtotal || prop.total) * 0.9)}
+                                {formatarMoeda(op.totalVista ?? (op.subtotal || op.total) * 0.9)}
                               </strong>
                             </div>
                           </div>
                         </div>
                       </div>
 
-                      {/* Botão de Aprovar Opção */}
-                      {onAprovarProposta && (
+                      {/* Botão de Confirmar / Aprovar Opção */}
+                      {podeConfirmar && (
                         <div className="pt-2 print:hidden">
                           <button
                             type="button"
-                            onClick={() => void handleAprovarOpcao(prop)}
-                            disabled={prop.status !== 'proposta'}
+                            onClick={() => void handleConfirmarOpcao(op)}
+                            disabled={op.status !== 'proposta'}
                             className={`w-full inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold uppercase tracking-wider text-white shadow-xs transition-all active:scale-95 disabled:opacity-40 cursor-pointer ${tema.btnBg}`}
                           >
                             <CheckCircle2 size={16} />
-                            {prop.status === 'proposta'
-                              ? `Aprovar ${tema.nome}`
-                              : `Status: ${prop.status.toUpperCase()}`}
+                            {op.status === 'proposta'
+                              ? `Confirmar ${op.tituloOpcao}`
+                              : isAprovadoEste
+                              ? 'Orçamento Confirmado'
+                              : `Status: ${op.status.toUpperCase()}`}
                           </button>
                         </div>
                       )}
@@ -513,15 +649,7 @@ Estamos à disposição para aprovar sua opção de preferência!`
                         <h4 className="text-xs sm:text-base font-extrabold text-white mt-0.5 leading-snug">
                           {analiseFinanceira.todasMesmoValor
                             ? 'Todas as opções comparadas possuem exatamente o mesmo valor total.'
-                            : `${
-                                OPCAO_TEMAS[
-                                  propostasComparadas.findIndex(
-                                    (p) => p.id === analiseFinanceira.maisEconomica.id
-                                  )
-                                ]?.nome || 'A proposta'
-                              } (${formatarNumeroVendaExibicao(
-                                analiseFinanceira.maisEconomica.numero
-                              )}) é a mais econômica, economizando ${formatarMoeda(
+                            : `${analiseFinanceira.maisEconomica.tituloOpcao} (${analiseFinanceira.maisEconomica.subtituloCodigo}) é a mais econômica, economizando ${formatarMoeda(
                                 analiseFinanceira.diff
                               )} (-${analiseFinanceira.percEconomia.toFixed(1)}%).`}
                         </h4>
@@ -540,9 +668,7 @@ Estamos à disposição para aprovar sua opção de preferência!`
                 </div>
               )}
 
-              {/* ── VISUALIZAÇÃO DE PRODUTOS RESPONSIVA ── */}
-
-              {/* 1. VISUALIZAÇÃO EM DISPOSITIVOS MÓVEIS (SMARTPHONES): ESTRUTURA DA VISUALIZAÇÃO DO PEDIDO DE VENDA */}
+              {/* ── 1. VISUALIZAÇÃO EM CELULARES ── */}
               <div className="block md:hidden space-y-4">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
@@ -556,32 +682,32 @@ Estamos à disposição para aprovar sua opção de preferência!`
                   </span>
                 </div>
 
-                {propostasFiltradasMobile.map((prop) => {
-                  const idxOriginal = propostasComparadas.findIndex((p) => p.id === prop.id)
-                  const tema = OPCAO_TEMAS[idxOriginal] || OPCAO_TEMAS[0]
+                {opcoesFiltradasMobile.map((op) => {
+                  const idxOriginal = opcoesComparadas.findIndex((p) => p.id === op.id)
+                  const tema = OPCAO_TEMAS[idxOriginal % OPCAO_TEMAS.length]
 
                   return (
                     <div
-                      key={prop.id}
+                      key={op.id}
                       className={`rounded-2xl border-2 ${tema.border} bg-white overflow-hidden shadow-xs`}
                     >
                       <div className={`px-4 py-2.5 ${tema.headerBg} border-b ${tema.border} flex items-center justify-between`}>
                         <div className="flex items-center gap-2">
                           <span className={`text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded ${tema.badgeBg}`}>
-                            {tema.nome}
+                            {op.tituloOpcao}
                           </span>
                           <span className="text-xs font-bold text-slate-900 tabular-nums">
-                            {formatarNumeroVendaExibicao(prop.numero)}
+                            {op.subtituloCodigo}
                           </span>
                         </div>
                         <span className="text-xs font-black text-slate-900 tabular-nums">
-                          {formatarMoeda(prop.total)}
+                          {formatarMoeda(op.total)}
                         </span>
                       </div>
 
                       <div className="divide-y divide-slate-100">
-                        {prop.itens && prop.itens.length > 0 ? (
-                          prop.itens.map((it, itIdx) => (
+                        {op.itens && op.itens.length > 0 ? (
+                          op.itens.map((it, itIdx) => (
                             <div key={itIdx} className="p-3 text-xs flex items-center justify-between gap-3">
                               <div className="min-w-0 flex-1">
                                 <p className="font-semibold text-slate-800 truncate">{it.produto_nome}</p>
@@ -615,7 +741,7 @@ Estamos à disposição para aprovar sua opção de preferência!`
                 })}
               </div>
 
-              {/* 2. VISUALIZAÇÃO EM TABLETS E DESKTOPS: TABELA MATRICIAL COMPARATIVA LADO A LADO */}
+              {/* ── 2. VISUALIZAÇÃO EM TABLETS E DESKTOPS ── */}
               <div className="hidden md:block rounded-2xl border border-slate-200 bg-white shadow-xs overflow-hidden">
                 <div className="border-b border-slate-100 bg-slate-50/70 px-5 py-3 flex items-center justify-between">
                   <div className="flex items-center gap-2">
@@ -638,26 +764,25 @@ Estamos à disposição para aprovar sua opção de preferência!`
                         <th className="px-4 py-3 text-left font-bold uppercase text-slate-400">
                           Item / Descrição
                         </th>
-                        {propostasComparadas.map((prop, idx) => {
-                          const tema = OPCAO_TEMAS[idx] || OPCAO_TEMAS[0]
+                        {opcoesComparadas.map((op, idx) => {
+                          const tema = OPCAO_TEMAS[idx % OPCAO_TEMAS.length]
                           return (
                             <th
-                              key={prop.id}
+                              key={op.id}
                               colSpan={mostrarValoresDosItens ? 3 : 1}
                               className={`px-3 py-2.5 text-center font-bold uppercase ${tema.columnBg} border-l border-slate-200/60`}
                             >
                               <span className={`px-2 py-0.5 rounded ${tema.badgeBg} text-[11px]`}>
-                                {tema.nome} ({formatarNumeroVendaExibicao(prop.numero)})
+                                {op.tituloOpcao}
                               </span>
                             </th>
                           )
                         })}
                       </tr>
-                      {/* Sub-header de colunas: Qtd | (Preço Unit e Total se visíveis) */}
                       <tr className="border-b border-slate-100 bg-slate-50/30 text-[10px] uppercase text-slate-400">
                         <th className="px-4 py-2 text-left">Produto</th>
-                        {propostasComparadas.map((prop) => (
-                          <React.Fragment key={prop.id}>
+                        {opcoesComparadas.map((op) => (
+                          <React.Fragment key={op.id}>
                             <th className="px-2 py-2 text-center border-l border-slate-200/40">Qtd</th>
                             {mostrarValoresDosItens && (
                               <>
@@ -678,12 +803,12 @@ Estamos à disposição para aprovar sua opção de preferência!`
                               <span className="truncate">{row.description}</span>
                             </div>
                           </td>
-                          {propostasComparadas.map((prop, pIdx) => {
-                            const it = row.itensPorProposta[prop.id]
-                            const tema = OPCAO_TEMAS[pIdx] || OPCAO_TEMAS[0]
+                          {opcoesComparadas.map((op, pIdx) => {
+                            const it = row.itensPorOpcao[op.id]
+                            const tema = OPCAO_TEMAS[pIdx % OPCAO_TEMAS.length]
 
                             return (
-                              <React.Fragment key={prop.id}>
+                              <React.Fragment key={op.id}>
                                 <td
                                   className={`px-2 py-3 text-center tabular-nums font-bold ${tema.columnBg} border-l border-slate-200/40`}
                                 >
@@ -712,19 +837,19 @@ Estamos à disposição para aprovar sua opção de preferência!`
                         <td className="px-4 py-3 text-left font-black uppercase text-xs">
                           Total Geral
                         </td>
-                        {propostasComparadas.map((prop, pIdx) => {
-                          const totalPecas = (prop.itens || []).reduce((acc, it) => acc + (it.quantidade || 0), 0)
-                          const tema = OPCAO_TEMAS[pIdx] || OPCAO_TEMAS[0]
+                        {opcoesComparadas.map((op, pIdx) => {
+                          const totalPecas = (op.itens || []).reduce((acc, it) => acc + (it.quantidade || 0), 0)
+                          const tema = OPCAO_TEMAS[pIdx % OPCAO_TEMAS.length]
 
                           return (
-                            <React.Fragment key={prop.id}>
+                            <React.Fragment key={op.id}>
                               {!mostrarValoresDosItens ? (
                                 <td
                                   className={`px-3 py-3 text-center tabular-nums ${tema.columnBg} border-l border-slate-200`}
                                 >
                                   <div className="text-[11px] text-slate-500 font-bold">{totalPecas} un</div>
                                   <div className={`text-sm font-black ${tema.textColor}`}>
-                                    {formatarMoeda(prop.total)}
+                                    {formatarMoeda(op.total)}
                                   </div>
                                 </td>
                               ) : (
@@ -738,7 +863,7 @@ Estamos à disposição para aprovar sua opção de preferência!`
                                   <td
                                     className={`px-3 py-3 text-right tabular-nums text-sm font-black ${tema.textColor} ${tema.columnBg}`}
                                   >
-                                    {formatarMoeda(prop.total)}
+                                    {formatarMoeda(op.total)}
                                   </td>
                                 </>
                               )}

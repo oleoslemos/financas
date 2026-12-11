@@ -402,10 +402,18 @@ export function V2TabelaPrecoPage() {
       importSummary && importSummary.skippedZeroCount > 0
         ? ` (${importSummary.skippedZeroCount} zerados desconsiderados)`
         : ''
-    showToast({
-      type: 'success',
-      text: `Importação concluída! ${res.registeredCount} novos cadastrados, ${res.updatedCount} atualizados${skippedTxt}.`,
-    })
+
+    if (res.productSaveError) {
+      showToast({
+        type: 'error',
+        text: `Tabela salva (${res.priceItemsCount} itens), mas erro ao gravar Produtos no Supabase: ${res.productSaveError}`,
+      })
+    } else {
+      showToast({
+        type: 'success',
+        text: `Importação concluída! ${res.registeredCount} produtos cadastrados e ${res.updatedCount} atualizados em Produtos (${res.priceItemsCount} itens na tabela)${skippedTxt}.`,
+      })
+    }
   }
 
   // Handle Open Edit Item Price
@@ -432,6 +440,8 @@ export function V2TabelaPrecoPage() {
     const updatedItems = (selectedTable.items || []).map((i) => {
       if (
         i.product_id === editingItem.item.product_id &&
+        (i.variation_id || '') === (editingItem.item.variation_id || '') &&
+        (i.grade || '') === (editingItem.item.grade || '') &&
         (i.sku === editingItem.item.sku || !i.sku)
       ) {
         const isMad = isMadressenzaItem(i)
@@ -1731,10 +1741,18 @@ export function V2TabelaPrecoPage() {
 
             {/* RESUMO DO PROCESSAMENTO */}
             {importSummary && (
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5 text-xs">
+                <div className="p-3 rounded-xl bg-indigo-50 border border-indigo-200">
+                  <span className="text-[10px] font-bold uppercase text-indigo-700 block">
+                    Produtos (Grade)
+                  </span>
+                  <span className="text-lg font-black text-indigo-900">
+                    {importSummary.groupedProductsCount}
+                  </span>
+                </div>
                 <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200">
                   <span className="text-[10px] font-bold uppercase text-emerald-700 block">
-                    Válidos p/ Importar
+                    Linhas Tabela
                   </span>
                   <span className="text-lg font-black text-emerald-900">
                     {importSummary.rows.length}

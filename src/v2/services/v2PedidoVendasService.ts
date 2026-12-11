@@ -22,7 +22,15 @@ export type StatusVenda = 'proposta' | 'aprovado' | 'faturado' | 'entregue' | 'c
 
 export type PedidoVendaItem = {
   produto_id: string
+  variation_id?: string | null
   produto_nome: string
+  grade?: string | null
+  variacao?: string | null
+  opcional_nome?: string | null
+  opcional_selecionado?: boolean
+  opcional_valor?: number
+  opcional_fabrica?: number
+  opcional_venda_minimo?: number
   quantidade: number
   preco_tabela: number
   preco_unitario: number
@@ -30,6 +38,27 @@ export type PedidoVendaItem = {
   preco_venda_minimo?: number
   desconto_percentual?: number
   total: number
+}
+
+export type OrcamentoProposta = {
+  id: string
+  nome: string
+  tabela_preco_id?: string
+  tabela_preco_nome?: string
+  formaPagamento: string
+  numeroParcelas: number
+  parcelasSemDesconto?: number
+  frete?: number
+  observacao?: string | null
+  subtotal: number
+  descontoTotal: number
+  total: number
+  desconto5xPercentual?: number
+  total5x?: number
+  descontoVistaPercentual?: number
+  totalVista?: number
+  condicaoSelecionada?: 'sem_desconto' | 'ate_5x' | 'a_vista'
+  itens: PedidoVendaItem[]
 }
 
 export type PedidoVenda = {
@@ -63,6 +92,10 @@ export type PedidoVenda = {
   descontoVistaPercentual?: number
   totalVista?: number
   condicaoSelecionada?: 'sem_desconto' | 'ate_5x' | 'a_vista'
+  // Múltiplos orçamentos dentro da proposta e controle de confirmação/cancelamento
+  orcamentos?: OrcamentoProposta[]
+  orcamento_aprovado_id?: string | null
+  origem_cancelamento?: 'proposta' | 'pedido' | null
   // Comissões
   vendedor_nome?: string | null
   comissao_percentual?: number | null
@@ -76,6 +109,57 @@ export type PedidoVenda = {
   itens: PedidoVendaItem[]
   created_at: string
   updated_at: string
+}
+
+/** Retorna os orçamentos de uma proposta (compatível com registros legados de 1 único orçamento). */
+export function getOrcamentosDaProposta(p: PedidoVenda): OrcamentoProposta[] {
+  if (Array.isArray(p.orcamentos) && p.orcamentos.length > 0) {
+    return p.orcamentos
+  }
+  return [
+    {
+      id: p.id,
+      nome: 'Orçamento 1',
+      tabela_preco_id: p.tabela_preco_id,
+      tabela_preco_nome: p.tabela_preco_nome,
+      formaPagamento: p.formaPagamento || 'Boleto',
+      numeroParcelas: Math.max(1, Number(p.numeroParcelas) || 1),
+      frete: Number(p.frete) || 0,
+      observacao: p.observacao ?? null,
+      subtotal: Number(p.subtotal) || 0,
+      descontoTotal: Number(p.descontoTotal) || 0,
+      total: Number(p.total) || 0,
+      desconto5xPercentual: p.desconto5xPercentual ?? 5,
+      total5x: p.total5x,
+      descontoVistaPercentual: p.descontoVistaPercentual ?? 10,
+      totalVista: p.totalVista,
+      condicaoSelecionada: p.condicaoSelecionada || 'sem_desconto',
+      itens: Array.isArray(p.itens) ? p.itens : [],
+    },
+  ]
+}
+
+/** Aplica os dados de um orçamento escolhido nos campos principais do pedido de venda. */
+export function aplicarOrcamentoNoPedido(pedido: PedidoVenda, orc: OrcamentoProposta): PedidoVenda {
+  return {
+    ...pedido,
+    tabela_preco_id: orc.tabela_preco_id ?? pedido.tabela_preco_id,
+    tabela_preco_nome: orc.tabela_preco_nome ?? pedido.tabela_preco_nome,
+    formaPagamento: orc.formaPagamento || pedido.formaPagamento,
+    numeroParcelas: Math.max(1, Number(orc.numeroParcelas) || 1),
+    frete: Number(orc.frete) || 0,
+    observacao: orc.observacao ?? pedido.observacao ?? null,
+    subtotal: Number(orc.subtotal) || 0,
+    descontoTotal: Number(orc.descontoTotal) || 0,
+    total: Number(orc.total) || 0,
+    desconto5xPercentual: orc.desconto5xPercentual ?? 5,
+    total5x: orc.total5x ?? 0,
+    descontoVistaPercentual: orc.descontoVistaPercentual ?? 10,
+    totalVista: orc.totalVista ?? 0,
+    condicaoSelecionada: orc.condicaoSelecionada || 'sem_desconto',
+    itens: Array.isArray(orc.itens) ? orc.itens : [],
+    orcamento_aprovado_id: orc.id,
+  }
 }
 
 const STORAGE_KEY = 'bemaviv_pedidos_venda'
@@ -248,6 +332,9 @@ export function cleanPedidoForSupabase(p: PedidoVenda): Record<string, any> {
     comissao_valor: p.comissao_valor != null ? Number(p.comissao_valor) : null,
     comissao_gerada: Boolean(p.comissao_gerada),
     comissao_data_geracao: p.comissao_data_geracao || null,
+    orcamentos: p.orcamentos || [],
+    orcamento_aprovado_id: p.orcamento_aprovado_id || null,
+    origem_cancelamento: p.origem_cancelamento || null,
     itens: p.itens || [],
     created_at: p.created_at || new Date().toISOString(),
     updated_at: p.updated_at || new Date().toISOString(),
@@ -398,6 +485,9 @@ export async function listPedidosVenda(): Promise<PedidoVenda[]> {
             comissao_data_geracao: rem.comissao_data_geracao ?? loc.comissao_data_geracao,
             pagamento_fabrica: rem.pagamento_fabrica ?? loc.pagamento_fabrica,
             resultado_liquido: rem.resultado_liquido ?? loc.resultado_liquido,
+            orcamentos: (rem.orcamentos && rem.orcamentos.length > 0 ? rem.orcamentos : loc.orcamentos),
+            orcamento_aprovado_id: rem.orcamento_aprovado_id ?? loc.orcamento_aprovado_id,
+            origem_cancelamento: rem.origem_cancelamento ?? loc.origem_cancelamento,
           }
         })
 
@@ -444,6 +534,9 @@ export async function syncPedidosVendaComSupabase(): Promise<{ ok: boolean; coun
         comissao_data_geracao: rem.comissao_data_geracao ?? loc.comissao_data_geracao,
         pagamento_fabrica: rem.pagamento_fabrica ?? loc.pagamento_fabrica,
         resultado_liquido: rem.resultado_liquido ?? loc.resultado_liquido,
+        orcamentos: (rem.orcamentos && rem.orcamentos.length > 0 ? rem.orcamentos : loc.orcamentos),
+        orcamento_aprovado_id: rem.orcamento_aprovado_id ?? loc.orcamento_aprovado_id,
+        origem_cancelamento: rem.origem_cancelamento ?? loc.origem_cancelamento,
       }
     })
 
@@ -553,10 +646,25 @@ function _descricaoVenda(pedido: PedidoVenda): string {
 
 // ─── Fluxo de Status ─────────────────────────────────────────────────────────
 
-export async function aprovarPedidoVenda(pedidoId: string): Promise<{ ok: true } | { ok: false; erro: string }> {
+export async function aprovarPedidoVenda(
+  pedidoId: string,
+  orcamentoId?: string
+): Promise<{ ok: true } | { ok: false; erro: string }> {
   const current = await listPedidosVenda()
-  const pedido = current.find((p) => p.id === pedidoId)
-  if (!pedido) return { ok: false, erro: 'Pedido não encontrado.' }
+  const pedidoOriginal = current.find((p) => p.id === pedidoId)
+  if (!pedidoOriginal) return { ok: false, erro: 'Pedido não encontrado.' }
+
+  let pedido = { ...pedidoOriginal }
+  const orcamentos = getOrcamentosDaProposta(pedido)
+  if (orcamentos.length > 0) {
+    const escolhido = orcamentoId
+      ? orcamentos.find((o) => o.id === orcamentoId) || orcamentos[0]
+      : orcamentos[0]
+    pedido = aplicarOrcamentoNoPedido(pedido, escolhido)
+    if (!pedido.orcamentos || pedido.orcamentos.length === 0) {
+      pedido.orcamentos = orcamentos
+    }
+  }
 
   // Reservar estoque ao aprovar
   if (pedido.itens && pedido.itens.length > 0) {
@@ -576,6 +684,7 @@ export async function aprovarPedidoVenda(pedidoId: string): Promise<{ ok: true }
   }
 
   pedido.status = 'aprovado'
+  pedido.origem_cancelamento = null
   await updatePedidoVenda(pedido)
   return { ok: true }
 }
@@ -707,7 +816,8 @@ export async function cancelarPedidoVenda(pedidoId: string): Promise<{ ok: true 
     await deleteContaPagarPorPedidoId(pedidoId)
   } catch {}
 
-  // 4. Alterar status para cancelado
+  // 4. Alterar status para cancelado registrando a origem (proposta ou pedido)
+  pedido.origem_cancelamento = pedido.status === 'proposta' ? 'proposta' : 'pedido'
   pedido.status = 'cancelado'
   await updatePedidoVenda(pedido)
   return { ok: true }
@@ -722,6 +832,10 @@ export async function voltarPedidoVendaStatus(
   if (!pedido) return { ok: false, erro: 'Pedido não encontrado.' }
 
   pedido.status = novoStatus
+  if (novoStatus === 'proposta') {
+    pedido.origem_cancelamento = null
+    pedido.orcamento_aprovado_id = null
+  }
   await updatePedidoVenda(pedido)
   return { ok: true }
 }

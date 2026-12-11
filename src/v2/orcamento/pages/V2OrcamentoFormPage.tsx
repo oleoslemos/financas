@@ -25,13 +25,19 @@ import {
   PedidoVenda,
   PedidoVendaItem,
 } from '../../services/v2PedidoVendasService'
-import { listPriceTables, V2PriceTable } from '../../services/v2TabelaPrecoService'
+import {
+  listPriceTables,
+  V2PriceTable,
+  V2PriceTableItem,
+  GroupedTableProduct,
+  groupPriceTableItemsByProduct,
+} from '../../services/v2TabelaPrecoService'
 import {
   listV2Products,
   V2Product,
-  getProductFullLabel,
-  normalizeFornecedor,
+  formatGradeVariacaoLabel,
 } from '../../services/v2ProdutosService'
+import { GradeOpcionalConfigurator } from '../../components/GradeOpcionalConfigurator'
 import { fetchClients, createClient, BemAvivClient } from '../../services/v2ClientesService'
 import { getCommercialRules, CommercialRules, DEFAULT_COMMERCIAL_RULES } from '../../services/v2CommercialRulesService'
 import { getCurrentV2User } from '../../services/v2AuthService'
@@ -86,6 +92,12 @@ export function V2OrcamentoFormPage() {
 
   // Search in Step 2 (Produtos)
   const [productSearch, setProductSearch] = useState('')
+  const [configuringProduct, setConfiguringProduct] = useState<{
+    group: GroupedTableProduct
+    selectedItem: V2PriceTableItem
+    opcionalSelected: boolean
+    quantity: number
+  } | null>(null)
   const [lastRemovedItem, setLastRemovedItem] = useState<{ item: PedidoVendaItem; index: number } | null>(null)
   const [toastMessage, setToastMessage] = useState<string | null>(null)
 
@@ -271,66 +283,79 @@ export function V2OrcamentoFormPage() {
     return map
   }, [products])
 
-  const availableProducts = useMemo(() => {
+  const groupedTableProducts = useMemo(() => {
     if (!activeTable || !activeTable.items) return []
-    if (!productSearch.trim()) return []
+    return groupPriceTableItemsByProduct(activeTable.items)
+  }, [activeTable])
+
+  const availableGroups = useMemo(() => {
+    if (!productSearch.trim()) return groupedTableProducts.slice(0, 20)
 
     const norm = (v?: string | null) =>
       (v || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
     const q = norm(productSearch)
-    return activeTable.items.filter((item) => {
-      const prod = productsMap.get(item.product_id)
-      const nome = norm(item.product_name || prod?.name)
-      const sku = norm(item.sku || prod?.code_sku)
-      const linha = norm(item.product_line || prod?.product_line)
-      const grade = norm(item.grade || prod?.grade)
-      const variacao = norm(item.variacao || prod?.variacao)
-      const opcional = norm(item.opcional || prod?.opcional_nome)
-      const forn = norm(item.fornecedor || prod?.fornecedor || item.bu || prod?.bu)
-      return (
-        nome.includes(q) ||
-        sku.includes(q) ||
-        linha.includes(q) ||
-        grade.includes(q) ||
-        variacao.includes(q) ||
-        opcional.includes(q) ||
-        forn.includes(q)
+    return groupedTableProducts.filter((g) => {
+      if (
+        norm(g.productName).includes(q) ||
+        norm(g.sku).includes(q) ||
+        norm(g.codFornecedor).includes(q) ||
+        norm(g.productLine).includes(q) ||
+        norm(g.fornecedor).includes(q)
+      ) {
+        return true
+      }
+      return g.items.some(
+        (opt) =>
+          norm(opt.grade).includes(q) ||
+          norm(opt.variacao).includes(q) ||
+          norm(opt.opcional).includes(q)
       )
     })
-  }, [activeTable, productSearch, productsMap])
+  }, [groupedTableProducts, productSearch])
 
   // 5. Item actions
-  const handleAddItem = (priceItem: V2PriceTable['items'][0], withOpcional: boolean = false) => {
+  const commitConfiguredItem = (
+    priceItem: V2PriceTableItem,
+    withOpcional: boolean,
+    qtyToAdd: number
+  ) => {
     const prod = productsMap.get(priceItem.product_id)
-    const baseName = getProductFullLabel({
-      name: priceItem.product_name || prod?.name || 'Produto',
-      grade: priceItem.grade ?? prod?.grade,
-      variacao: priceItem.variacao ?? prod?.variacao,
-    })
-    const opcionalNome = priceItem.opcional || prod?.opcional_nome
+    const gradeLabel = formatGradeVariacaoLabel(
+      priceItem.grade ?? prod?.grade,
+      priceItem.variacao ?? prod?.variacao
+    )
+    const baseName = gradeLabel
+      ? `${priceItem.product_name || prod?.name || 'Produto'} — ${gradeLabel}`
+      : priceItem.product_name || prod?.name || 'Produto'
+    const opcionalNome = priceItem.opcional || prod?.opcional_nome || null
     const opcVendaSug =
       Number(priceItem.sugestao_vendas_opcional) || Number(priceItem.valor_venda_opcional) || 0
     const opcVendaMin = Number(priceItem.valor_venda_opcional) || 0
     const opcFabrica = Number(priceItem.valor_fabrica_opcional) || 0
+    const useOpc = Boolean(withOpcional && opcionalNome && opcVendaSug > 0)
 
-    const displayName =
-      withOpcional && opcionalNome ? `${baseName} + ${opcionalNome}` : baseName
-    const itemKeyId = withOpcional ? `${priceItem.product_id}::OPC` : priceItem.product_id
+    const displayName = useOpc && opcionalNome ? `${baseName} + ${opcionalNome}` : baseName
+    const baseUnitPrice = priceItem.sugestao_vendas || priceItem.tabela_vendas_sul || 0
+    const baseFabrica = priceItem.tabela_fabrica || prod?.cost_price || 0
+    const baseVendaMin = priceItem.tabela_vendas_sul || 0
+
+    const unitPrice = baseUnitPrice + (useOpc ? opcVendaSug : 0)
+    const precoFabrica = baseFabrica + (useOpc ? opcFabrica : 0)
+    const precoVendaMin = baseVendaMin + (useOpc ? opcVendaMin : 0)
 
     setItems((prev) => {
-      const existing = prev.find((it) => it.produto_id === itemKeyId)
-      const baseUnitPrice = priceItem.sugestao_vendas || priceItem.tabela_vendas_sul || 0
-      const baseFabrica = priceItem.tabela_fabrica || prod?.cost_price || 0
-      const baseVendaMin = priceItem.tabela_vendas_sul || 0
-
-      const unitPrice = withOpcional ? baseUnitPrice + opcVendaSug : baseUnitPrice
-      const precoFabrica = withOpcional ? baseFabrica + opcFabrica : baseFabrica
-      const precoVendaMin = withOpcional ? baseVendaMin + opcVendaMin : baseVendaMin
+      const existing = prev.find(
+        (it) =>
+          it.produto_id === priceItem.product_id &&
+          (it.variation_id || '') === (priceItem.variation_id || '') &&
+          (it.grade || '') === (priceItem.grade || '') &&
+          Boolean(it.opcional_selecionado) === useOpc
+      )
 
       if (existing) {
         return prev.map((it) => {
-          if (it.produto_id === itemKeyId) {
-            const novaQtd = it.quantidade + 1
+          if (it === existing) {
+            const novaQtd = it.quantidade + qtyToAdd
             const total = novaQtd * it.preco_unitario
             return { ...it, quantidade: novaQtd, total }
           }
@@ -341,25 +366,52 @@ export function V2OrcamentoFormPage() {
       return [
         ...prev,
         {
-          produto_id: itemKeyId,
+          produto_id: priceItem.product_id,
+          variation_id: priceItem.variation_id || null,
           produto_nome: displayName,
-          quantidade: 1,
+          grade: priceItem.grade || null,
+          variacao: priceItem.variacao || null,
+          opcional_nome: opcionalNome,
+          opcional_selecionado: useOpc,
+          opcional_valor: useOpc ? opcVendaSug : 0,
+          opcional_fabrica: useOpc ? opcFabrica : 0,
+          opcional_venda_minimo: useOpc ? opcVendaMin : 0,
+          quantidade: qtyToAdd,
           preco_tabela: unitPrice,
           preco_unitario: unitPrice,
           preco_fabrica: precoFabrica,
           preco_venda_minimo: precoVendaMin,
           desconto_percentual: 0,
-          total: unitPrice,
+          total: unitPrice * qtyToAdd,
         },
       ]
     })
   }
 
-  const handleUpdateQuantity = (produtoId: string, delta: number) => {
+  const handleOpenOrAddGroup = (group: GroupedTableProduct) => {
+    const first = group.items[0]
+    if (!first) return
+    const needsConfigurator =
+      group.items.length > 1 || group.hasOpcional || Boolean(first.grade) || Boolean(first.variacao)
+
+    if (!needsConfigurator) {
+      commitConfiguredItem(first, false, 1)
+      return
+    }
+
+    setConfiguringProduct({
+      group,
+      selectedItem: first,
+      opcionalSelected: false,
+      quantity: 1,
+    })
+  }
+
+  const handleUpdateQuantity = (itemIndex: number, delta: number) => {
     setItems((prev) =>
       prev
-        .map((it) => {
-          if (it.produto_id === produtoId) {
+        .map((it, idx) => {
+          if (idx === itemIndex) {
             const novaQtd = it.quantidade + delta
             if (novaQtd <= 0) return null
             const total = novaQtd * it.preco_unitario
@@ -371,10 +423,10 @@ export function V2OrcamentoFormPage() {
     )
   }
 
-  const handleUpdateDiscount = (produtoId: string, discPercent: number) => {
+  const handleUpdateDiscount = (itemIndex: number, discPercent: number) => {
     setItems((prev) =>
-      prev.map((it) => {
-        if (it.produto_id === produtoId) {
+      prev.map((it, idx) => {
+        if (idx === itemIndex) {
           const pTabela = it.preco_tabela
           const desc = Math.min(100, Math.max(0, discPercent))
           const unit = pTabela * (1 - desc / 100)
@@ -856,7 +908,9 @@ export function V2OrcamentoFormPage() {
                 Catálogo da Tabela Ativa
               </span>
               <span className="text-xs text-slate-400 font-bold">
-                {productSearch.trim() ? `${availableProducts.length} resultado${availableProducts.length !== 1 ? 's' : ''}` : 'Digite para buscar'}
+                {productSearch.trim()
+                  ? `${availableGroups.length} resultado${availableGroups.length !== 1 ? 's' : ''}`
+                  : `${groupedTableProducts.length} produtos na tabela`}
               </span>
             </div>
 
@@ -865,87 +919,109 @@ export function V2OrcamentoFormPage() {
               <input
                 id="catalogo-busca-input"
                 type="text"
-                placeholder="Buscar produto por nome, SKU, linha..."
+                placeholder="Buscar produto por nome, SKU, grade ou linha..."
                 value={productSearch}
                 onChange={(e) => setProductSearch(e.target.value)}
                 className="w-full pl-9 pr-4 py-2.5 rounded-xl border border-slate-200 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#0D6BAF]/20"
               />
             </div>
 
-            <div className="space-y-1.5 max-h-[360px] overflow-y-auto divide-y divide-slate-100">
-              {availableProducts.slice(0, 40).map((pItem, idx) => {
-                const prod = productsMap.get(pItem.product_id)
-                const price = pItem.sugestao_vendas || pItem.tabela_vendas_sul || 0
-                const forn = normalizeFornecedor(
-                  pItem.fornecedor || prod?.fornecedor,
-                  pItem.bu || prod?.bu,
-                  pItem.product_line || prod?.product_line,
-                  pItem.product_name || prod?.name
-                )
-                const grade = pItem.grade || prod?.grade
-                const variacao = pItem.variacao || prod?.variacao
-                const opcionalNome = pItem.opcional || prod?.opcional_nome
-                const opcPrice =
-                  Number(pItem.sugestao_vendas_opcional) || Number(pItem.valor_venda_opcional) || 0
-
-                return (
-                  <div
-                    key={`${pItem.product_id}-${idx}`}
-                    className="pt-2 flex items-center justify-between gap-2 hover:bg-slate-50/70 p-2 rounded-xl transition"
+            {configuringProduct && (
+              <div className="space-y-2">
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setConfiguringProduct(null)}
+                    className="!w-auto text-xs font-bold text-slate-500 hover:text-slate-800 flex items-center gap-1"
                   >
-                    <div className="min-w-0 flex-1">
-                      <div className="text-xs font-bold text-slate-900 truncate">
-                        {pItem.product_name || prod?.name}
-                        {grade ? ` — ${grade}` : ''}
-                        {variacao ? ` (${variacao})` : ''}
-                      </div>
-                      <div className="text-[10px] text-slate-400 flex items-center gap-1.5 flex-wrap">
-                        <span
-                          className={`px-1 py-0.2 rounded font-bold ${
-                            forn === 'MADRESSENZA'
-                              ? 'bg-amber-50 text-amber-800'
-                              : 'bg-sky-50 text-[#0D6BAF]'
-                          }`}
-                        >
-                          {forn}
+                    <X className="w-3.5 h-3.5" />
+                    Fechar seleção de Grade
+                  </button>
+                </div>
+                <GradeOpcionalConfigurator
+                  group={configuringProduct.group}
+                  selectedItem={configuringProduct.selectedItem}
+                  opcionalSelected={configuringProduct.opcionalSelected}
+                  quantity={configuringProduct.quantity}
+                  showQuantityControls
+                  confirmLabel="ADICIONAR AO ORÇAMENTO"
+                  onSelectGradeItem={(tblIt) =>
+                    setConfiguringProduct((prev) =>
+                      prev ? { ...prev, selectedItem: tblIt } : null
+                    )
+                  }
+                  onToggleOpcional={(checked) =>
+                    setConfiguringProduct((prev) =>
+                      prev ? { ...prev, opcionalSelected: checked } : null
+                    )
+                  }
+                  onChangeQuantity={(qty) =>
+                    setConfiguringProduct((prev) => (prev ? { ...prev, quantity: qty } : null))
+                  }
+                  onConfirm={() => {
+                    commitConfiguredItem(
+                      configuringProduct.selectedItem,
+                      configuringProduct.opcionalSelected,
+                      configuringProduct.quantity
+                    )
+                    setConfiguringProduct(null)
+                  }}
+                  formatMoney={formatBRL}
+                />
+              </div>
+            )}
+
+            <div className="space-y-1.5 max-h-[360px] overflow-y-auto divide-y divide-slate-100">
+              {availableGroups.slice(0, 40).map((group) => (
+                <div
+                  key={group.groupKey}
+                  className="pt-2 flex items-center justify-between gap-2 hover:bg-slate-50/70 p-2 rounded-xl transition"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-bold text-slate-900 truncate">
+                      {group.productName}
+                    </div>
+                    <div className="text-[10px] text-slate-400 flex items-center gap-1.5 flex-wrap">
+                      <span
+                        className={`px-1 py-0.2 rounded font-bold ${
+                          group.fornecedor === 'MADRESSENZA'
+                            ? 'bg-amber-50 text-amber-800'
+                            : 'bg-sky-50 text-[#0D6BAF]'
+                        }`}
+                      >
+                        {group.fornecedor}
+                      </span>
+                      <span className="font-mono">{group.sku}</span>
+                      <span>• {group.productLine}</span>
+                      {group.items.length > 1 && (
+                        <span className="text-purple-700 font-bold">
+                          • Grade: {group.items.length} opções
                         </span>
-                        <span className="font-mono">{pItem.sku || prod?.code_sku}</span>
-                        {pItem.product_line && <span>• {pItem.product_line}</span>}
-                      </div>
-                      {opcionalNome && opcPrice > 0 && (
-                        <div className="text-[10px] text-emerald-700 font-semibold truncate">
-                          + {opcionalNome}: +{formatBRL(opcPrice)}
-                        </div>
+                      )}
+                      {group.hasOpcional && (
+                        <span className="text-emerald-700 font-bold">• + Opcional</span>
                       )}
                     </div>
-
-                    <div className="text-right shrink-0 flex flex-col items-end gap-1">
-                      <div className="text-xs font-black text-[#0D6BAF] tabular-nums">
-                        {formatBRL(price)}
-                      </div>
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => handleAddItem(pItem, false)}
-                          className="!w-auto px-2.5 py-1 rounded-lg bg-sky-50 text-[#0D6BAF] hover:bg-[#0D6BAF] hover:text-white border border-sky-100 text-[11px] font-bold transition active:scale-95"
-                        >
-                          + Adicionar
-                        </button>
-                        {opcionalNome && opcPrice > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => handleAddItem(pItem, true)}
-                            className="!w-auto px-2 py-1 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-600 hover:text-white border border-emerald-200 text-[10px] font-bold transition active:scale-95"
-                            title={`Adicionar com ${opcionalNome} (${formatBRL(price + opcPrice)})`}
-                          >
-                            + c/ Opc.
-                          </button>
-                        )}
-                      </div>
-                    </div>
                   </div>
-                )
-              })}
+
+                  <div className="text-right shrink-0 flex flex-col items-end gap-1">
+                    <div className="text-xs font-black text-[#0D6BAF] tabular-nums">
+                      {group.items.length > 1 && group.minPrice !== group.maxPrice
+                        ? `a partir de ${formatBRL(group.minPrice)}`
+                        : formatBRL(group.minPrice)}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleOpenOrAddGroup(group)}
+                      className="!w-auto px-2.5 py-1 rounded-lg bg-sky-50 text-[#0D6BAF] hover:bg-[#0D6BAF] hover:text-white border border-sky-100 text-[11px] font-bold transition active:scale-95"
+                    >
+                      {group.items.length > 1 || group.hasOpcional
+                        ? 'Selecionar Grade'
+                        : '+ Adicionar'}
+                    </button>
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
 
@@ -976,7 +1052,7 @@ export function V2OrcamentoFormPage() {
                   const pricing = getItemPricing(it)
 
                   return (
-                    <div key={it.produto_id || idx} className="pt-2 space-y-2">
+                    <div key={`${it.produto_id || 'it'}-${it.variation_id || ''}-${idx}`} className="pt-2 space-y-2">
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex-1 min-w-0">
                           <div className="text-xs font-bold text-slate-900 leading-tight">
@@ -1003,7 +1079,7 @@ export function V2OrcamentoFormPage() {
                         <div className="flex items-center border border-slate-200 rounded-xl bg-slate-50 overflow-hidden">
                           <button
                             type="button"
-                            onClick={() => handleUpdateQuantity(it.produto_id, -1)}
+                            onClick={() => handleUpdateQuantity(idx, -1)}
                             className="w-8 h-8 flex items-center justify-center text-slate-600 hover:bg-slate-200 active:bg-slate-300 transition"
                           >
                             <Minus className="w-3.5 h-3.5" />
@@ -1013,7 +1089,7 @@ export function V2OrcamentoFormPage() {
                           </span>
                           <button
                             type="button"
-                            onClick={() => handleUpdateQuantity(it.produto_id, 1)}
+                            onClick={() => handleUpdateQuantity(idx, 1)}
                             className="w-8 h-8 flex items-center justify-center text-slate-600 hover:bg-slate-200 active:bg-slate-300 transition"
                           >
                             <Plus className="w-3.5 h-3.5" />
@@ -1028,7 +1104,7 @@ export function V2OrcamentoFormPage() {
                             min="0"
                             max={maxDiscountAllowed}
                             value={it.desconto_percentual || 0}
-                            onChange={(e) => handleUpdateDiscount(it.produto_id, parseFloat(e.target.value) || 0)}
+                            onChange={(e) => handleUpdateDiscount(idx, parseFloat(e.target.value) || 0)}
                             className="w-14 px-1.5 py-1 text-center rounded-lg border border-slate-200 text-xs font-bold text-slate-800 focus:outline-none focus:ring-1 focus:ring-[#0D6BAF]"
                           />
                           <span className="text-[10px] font-bold text-slate-400">%</span>

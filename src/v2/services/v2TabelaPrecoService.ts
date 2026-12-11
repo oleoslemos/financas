@@ -3,10 +3,13 @@ import { supabase } from '../../lib/supabaseClient'
 import {
   listV2Products,
   saveV2ProductsBatch,
+  lastSaveProductError,
   normalizeFornecedor,
-  buildProductCompositeKey,
+  buildProductGroupKey,
+  formatGradeVariacaoLabel,
   getSkuPrefixForFornecedor,
   V2Product,
+  ProductVariation,
   FornecedorTipo,
 } from './v2ProdutosService'
 
@@ -16,6 +19,7 @@ export type PriceTableFornecedor = FornecedorTipo | 'AMBOS'
 
 export interface V2PriceTableItem {
   product_id: string
+  variation_id?: string | null // ID da Grade/Variação dentro do produto pai
   sku: string
   product_name: string // DESCRIÇÃO
   product_line: string // LINHA
@@ -49,6 +53,20 @@ export interface V2PriceTable {
   updated_at: string
 }
 
+export interface GroupedTableProduct {
+  groupKey: string
+  productId: string
+  productName: string
+  productLine: string
+  fornecedor: FornecedorTipo
+  codFornecedor?: string | null
+  sku: string
+  items: V2PriceTableItem[]
+  minPrice: number
+  maxPrice: number
+  hasOpcional: boolean
+}
+
 // ─── STORAGE KEYS & CONSTANTS ────────────────────────────────────────────────
 const KEY_PRICE_TABLES = 'v2_price_tables_v2'
 export const SUPABASE_TABLE = 'bemaviv_tabela_preco'
@@ -61,10 +79,16 @@ export function isMadressenzaItem(item: {
   product_line?: string | null
   product_name?: string | null
 }): boolean {
-  return normalizeFornecedor(item.fornecedor, item.bu, item.product_line, item.product_name) === 'MADRESSENZA'
+  return (
+    normalizeFornecedor(item.fornecedor, item.bu, item.product_line, item.product_name) ===
+    'MADRESSENZA'
+  )
 }
 
-export function inferTableFornecedor(items: V2PriceTableItem[], explicit?: string | null): PriceTableFornecedor {
+export function inferTableFornecedor(
+  items: V2PriceTableItem[],
+  explicit?: string | null
+): PriceTableFornecedor {
   if (explicit === "EKO'7" || explicit === 'MADRESSENZA' || explicit === 'AMBOS') {
     return explicit
   }
@@ -82,14 +106,64 @@ export function inferTableFornecedor(items: V2PriceTableItem[], explicit?: strin
 }
 
 /**
- * Cálculo: Tabela Vendas Sul + % Reajuste
- * Regra determinística formal (B1):
- * - base = vendas_sul * (1 + reajuste/100)
- * - v = trunc(base)
- * - u = v mod 10
- * - se u = 0: mantém v (já termina em 0)
- * - se 1 <= u <= 5: v - u + 5 (arredonda para final 5)
- * - se 6 <= u <= 9: v - u + 10 (arredonda para a próxima dezena)
+ * Agrupa os itens de uma Tabela de Preço por Produto Pai (FORNECEDOR | LINHA | DESCRIÇÃO),
+ * permitindo na Proposta selecionar o produto e depois escolher a Grade e o Opcional.
+ */
+export function groupPriceTableItemsByProduct(
+  items: V2PriceTableItem[]
+): GroupedTableProduct[] {
+  const groups = new Map<string, GroupedTableProduct>()
+
+  for (const item of items || []) {
+    const forn = normalizeFornecedor(
+      item.fornecedor,
+      item.bu,
+      item.product_line,
+      item.product_name
+    )
+    const groupKey = buildProductGroupKey({
+      fornecedor: forn,
+      product_line: item.product_line,
+      name: item.product_name,
+    })
+
+    const price = Number(item.sugestao_vendas) || Number(item.tabela_vendas_sul) || 0
+    const hasOpc = Boolean(
+      item.opcional && (Number(item.valor_venda_opcional) || Number(item.sugestao_vendas_opcional)) > 0
+    )
+
+    const existing = groups.get(groupKey)
+    if (!existing) {
+      groups.set(groupKey, {
+        groupKey,
+        productId: item.product_id,
+        productName: item.product_name,
+        productLine: item.product_line || 'Geral',
+        fornecedor: forn,
+        codFornecedor: item.cod_fornecedor || item.cod_group7 || null,
+        sku: (item.sku || 'SKU').replace(/-[VG]\d+$/i, ''),
+        items: [item],
+        minPrice: price,
+        maxPrice: price,
+        hasOpcional: hasOpc,
+      })
+    } else {
+      existing.items.push(item)
+      if (price > 0 && (existing.minPrice === 0 || price < existing.minPrice)) {
+        existing.minPrice = price
+      }
+      if (price > existing.maxPrice) {
+        existing.maxPrice = price
+      }
+      if (hasOpc) existing.hasOpcional = true
+    }
+  }
+
+  return Array.from(groups.values())
+}
+
+/**
+ * Cálculo: Tabela Vendas Sul + % Reajuste (Regra B1)
  */
 export function calcSugestaoVendas(tabelaVendasSul: number, reajustePercent: number): number {
   if (!tabelaVendasSul || tabelaVendasSul <= 0) return 0
@@ -107,9 +181,6 @@ export function calcSugestaoVendas(tabelaVendasSul: number, reajustePercent: num
   }
 }
 
-/**
- * Regra: "Tabela Fábrica (R$)" / "Valor Ponto" = Resultado com 5 casas decimais.
- */
 export function calcPonto(tabelaFabrica: number, valorPonto: number): number {
   if (!valorPonto || valorPonto <= 0 || !tabelaFabrica || tabelaFabrica <= 0) return 0
   const raw = tabelaFabrica / valorPonto
@@ -135,7 +206,9 @@ export async function listPriceTables(): Promise<V2PriceTable[]> {
       if (!error && data && data.length > 0) {
         list = data.map((t: Record<string, unknown>) => {
           const items = Array.isArray(t.items) ? (t.items as V2PriceTableItem[]) : []
-          const meta = (t.metadata && typeof t.metadata === 'object' ? t.metadata : {}) as Record<string, unknown>
+          const meta = (t.metadata && typeof t.metadata === 'object'
+            ? t.metadata
+            : {}) as Record<string, unknown>
           const rawForn = (t.fornecedor as string | undefined) || (meta.fornecedor as string | undefined)
           return {
             ...(t as unknown as V2PriceTable),
@@ -184,7 +257,6 @@ async function upsertPriceTableToSupabase(fullTable: V2PriceTable): Promise<stri
   const { error } = await supabase.from(SUPABASE_TABLE).upsert(payload)
   if (!error) return null
 
-  // Fallback se coluna fornecedor ainda não existir em bemaviv_tabela_preco
   if (error.message?.includes('fornecedor')) {
     const { fornecedor: _omit, ...fallbackPayload } = payload
     void _omit
@@ -193,7 +265,7 @@ async function upsertPriceTableToSupabase(fullTable: V2PriceTable): Promise<stri
     return `[savePriceTable] ERRO ao salvar em "${SUPABASE_TABLE}": ${retryErr.message}`
   }
 
-  return `[savePriceTable] ERRO ao salvar em "${SUPABASE_TABLE}": ${error.message} (code: ${error.code}, details: ${error.details}, hint: ${error.hint})`
+  return `[savePriceTable] ERRO ao salvar em "${SUPABASE_TABLE}": ${error.message} (code: ${error.code})`
 }
 
 export async function savePriceTable(
@@ -316,41 +388,84 @@ export async function deletePriceTable(id: string): Promise<void> {
   localStorage.setItem(KEY_PRICE_TABLES, JSON.stringify(filtered))
 }
 
-function productToPriceTableItem(
+/**
+ * Converte um produto (Simples ou com Grade em `variations`) em linhas de Tabela de Preço.
+ */
+export function productToPriceTableItems(
   p: V2Product,
   reajustePercent: number,
   valorPonto: number
-): V2PriceTableItem {
+): V2PriceTableItem[] {
   const forn = normalizeFornecedor(p.fornecedor, p.bu, p.product_line, p.name)
   const isMad = forn === 'MADRESSENZA'
-  const valOpcVenda = Number(p.opcional_valor_venda) || 0
-  return {
-    product_id: p.id,
-    sku: p.code_sku || 'SKU',
-    product_name: p.name,
-    product_line: p.product_line || 'Geral',
-    grade: p.grade || null,
-    variacao: p.variacao || null,
-    opcional: p.opcional_nome || null,
-    valor_venda_opcional: valOpcVenda,
-    valor_fabrica_opcional: Number(p.opcional_valor_fabrica) || 0,
-    sugestao_vendas_opcional: valOpcVenda > 0 ? calcSugestaoVendas(valOpcVenda, reajustePercent) : 0,
-    fornecedor: forn,
-    cod_fornecedor: p.cod_fornecedor || p.cod_group7 || null,
-    ncm: p.ncm || null,
-    cod_group7: p.cod_group7 || p.cod_fornecedor || undefined,
-    bu: forn,
-    tabela_fabrica: p.cost_price || 0,
-    tabela_vendas_sul: p.sale_price || 0,
-    sugestao_vendas: calcSugestaoVendas(p.sale_price || 0, reajustePercent),
-    ponto: isMad ? 0 : calcPonto(p.cost_price || 0, valorPonto),
+
+  if (p.type === 'VARIACAO' && Array.isArray(p.variations) && p.variations.length > 0) {
+    return p.variations.map((v, idx) => {
+      const valOpcVenda =
+        v.opcional_valor_venda != null
+          ? Number(v.opcional_valor_venda)
+          : Number(p.opcional_valor_venda) || 0
+      const valOpcFab =
+        v.opcional_valor_fabrica != null
+          ? Number(v.opcional_valor_fabrica)
+          : Number(p.opcional_valor_fabrica) || 0
+      const opcNome = v.opcional_nome ?? p.opcional_nome ?? null
+      const fab = Number(v.cost_price) || 0
+      const sul = Number(v.sale_price) || 0
+      return {
+        product_id: p.id,
+        variation_id: v.id,
+        sku: v.sku || `${p.code_sku || 'SKU'}-G${idx + 1}`,
+        product_name: p.name,
+        product_line: p.product_line || 'Geral',
+        grade: v.grade ?? v.name ?? null,
+        variacao: v.variacao ?? null,
+        opcional: opcNome,
+        valor_venda_opcional: valOpcVenda,
+        valor_fabrica_opcional: valOpcFab,
+        sugestao_vendas_opcional:
+          valOpcVenda > 0 ? calcSugestaoVendas(valOpcVenda, reajustePercent) : 0,
+        fornecedor: forn,
+        cod_fornecedor: p.cod_fornecedor || p.cod_group7 || null,
+        ncm: p.ncm || null,
+        cod_group7: p.cod_group7 || p.cod_fornecedor || undefined,
+        bu: forn,
+        tabela_fabrica: fab,
+        tabela_vendas_sul: sul,
+        sugestao_vendas: calcSugestaoVendas(sul, reajustePercent),
+        ponto: isMad ? 0 : calcPonto(fab, valorPonto),
+      }
+    })
   }
+
+  const valOpcVenda = Number(p.opcional_valor_venda) || 0
+  return [
+    {
+      product_id: p.id,
+      variation_id: null,
+      sku: p.code_sku || 'SKU',
+      product_name: p.name,
+      product_line: p.product_line || 'Geral',
+      grade: p.grade || null,
+      variacao: p.variacao || null,
+      opcional: p.opcional_nome || null,
+      valor_venda_opcional: valOpcVenda,
+      valor_fabrica_opcional: Number(p.opcional_valor_fabrica) || 0,
+      sugestao_vendas_opcional:
+        valOpcVenda > 0 ? calcSugestaoVendas(valOpcVenda, reajustePercent) : 0,
+      fornecedor: forn,
+      cod_fornecedor: p.cod_fornecedor || p.cod_group7 || null,
+      ncm: p.ncm || null,
+      cod_group7: p.cod_group7 || p.cod_fornecedor || undefined,
+      bu: forn,
+      tabela_fabrica: p.cost_price || 0,
+      tabela_vendas_sul: p.sale_price || 0,
+      sugestao_vendas: calcSugestaoVendas(p.sale_price || 0, reajustePercent),
+      ponto: isMad ? 0 : calcPonto(p.cost_price || 0, valorPonto),
+    },
+  ]
 }
 
-/**
- * Cria uma nova Tabela de Preço incluindo os produtos já cadastrados no menu Produtos
- * (com suporte a separação por fornecedor: AMBOS, EKO'7 ou MADRESSENZA).
- */
 export async function createPriceTableWithAllProducts(
   name: string,
   reajustePercent: number,
@@ -369,7 +484,7 @@ export async function createPriceTableWithAllProducts(
   })
 
   const items: V2PriceTableItem[] = copyAllProducts
-    ? eligibleProducts.map((p) => productToPriceTableItem(p, reajustePercent, valorPonto))
+    ? eligibleProducts.flatMap((p) => productToPriceTableItems(p, reajustePercent, valorPonto))
     : []
 
   const shouldBeDefault = isDefault || currentTables.length === 0
@@ -392,28 +507,45 @@ export async function createPriceTableWithAllProducts(
 }
 
 /**
- * Adiciona produtos ausentes a uma Tabela de Preço existente com 1 clique
+ * Adiciona produtos ou grades ausentes a uma Tabela de Preço existente
  */
-export async function syncMissingProductsToPriceTable(tableId: string): Promise<V2PriceTable | null> {
+export async function syncMissingProductsToPriceTable(
+  tableId: string
+): Promise<V2PriceTable | null> {
   const tables = await listPriceTables()
   const table = tables.find((t) => t.id === tableId)
   if (!table) return null
 
   const allProducts = await listV2Products()
-  const existingProductIds = new Set(table.items.map((i) => i.product_id))
   const tblForn = table.fornecedor || 'AMBOS'
 
-  const missingProducts = allProducts.filter((p) => {
-    if (p.active === false || existingProductIds.has(p.id)) return false
-    if (tblForn === 'AMBOS') return true
-    return normalizeFornecedor(p.fornecedor, p.bu, p.product_line, p.name) === tblForn
-  })
-
-  if (missingProducts.length === 0) return table
-
-  const newItems = missingProducts.map((p) =>
-    productToPriceTableItem(p, table.reajuste_percent, table.valor_ponto || 0)
+  const existingKeys = new Set(
+    (table.items || []).map(
+      (i) =>
+        `${i.product_id}::${i.variation_id || ''}::${(i.grade || '').toUpperCase()}::${(i.variacao || '').toUpperCase()}`
+    )
   )
+
+  const newItems: V2PriceTableItem[] = []
+  for (const p of allProducts) {
+    if (p.active === false) continue
+    if (
+      tblForn !== 'AMBOS' &&
+      normalizeFornecedor(p.fornecedor, p.bu, p.product_line, p.name) !== tblForn
+    ) {
+      continue
+    }
+    const expanded = productToPriceTableItems(p, table.reajuste_percent, table.valor_ponto || 0)
+    for (const candidate of expanded) {
+      const k = `${candidate.product_id}::${candidate.variation_id || ''}::${(candidate.grade || '').toUpperCase()}::${(candidate.variacao || '').toUpperCase()}`
+      if (!existingKeys.has(k)) {
+        existingKeys.add(k)
+        newItems.push(candidate)
+      }
+    }
+  }
+
+  if (newItems.length === 0) return table
 
   return savePriceTable({
     ...table,
@@ -421,10 +553,6 @@ export async function syncMissingProductsToPriceTable(tableId: string): Promise<
   })
 }
 
-/**
- * Atualiza os preços de fábrica e venda de um produto em todas as tabelas de preço ativas,
- * recalculando sugestão de vendas e pontuação.
- */
 export async function updateProductPricesInPriceTables(
   productId: string,
   costPrice: number,
@@ -432,18 +560,20 @@ export async function updateProductPricesInPriceTables(
 ): Promise<void> {
   const tables = await listPriceTables()
   for (const table of tables) {
-    const itemIndex = (table.items || []).findIndex((i) => i.product_id === productId)
-    if (itemIndex >= 0) {
-      const updatedItems = [...table.items]
-      const oldItem = updatedItems[itemIndex]
+    let changed = false
+    const updatedItems = (table.items || []).map((oldItem) => {
+      if (oldItem.product_id !== productId || oldItem.variation_id) return oldItem
+      changed = true
       const isMad = isMadressenzaItem(oldItem)
-      updatedItems[itemIndex] = {
+      return {
         ...oldItem,
         tabela_fabrica: costPrice,
         tabela_vendas_sul: salePrice,
         sugestao_vendas: calcSugestaoVendas(salePrice, table.reajuste_percent),
         ponto: isMad ? 0 : calcPonto(costPrice, table.valor_ponto || 0),
       }
+    })
+    if (changed) {
       await savePriceTable({
         ...table,
         items: updatedItems,
@@ -455,21 +585,20 @@ export async function updateProductPricesInPriceTables(
 // ─── FERRAMENTA DE IMPORTAÇÃO (PLANILHA 13 COLUNAS + XLS/XLSX/CSV/COLAR) ─────
 
 export interface ParsedImportRow {
-  sku?: string // ID / SKU
-  product_name: string // DESCRIÇÃO
-  grade?: string // GRADE
-  tabela_vendas_sul: number // VALOR VENDA
-  variacao?: string // VARIAÇÃO
-  opcional?: string // OPCIONAL
-  valor_venda_opcional?: number // VALOR VENDA OPCIONAL
-  product_line: string // LINHA
-  fornecedor?: string // FORNECEDOR
-  cod_fornecedor?: string // COD. FORNECEDOR
-  ncm?: string // NCM
-  tabela_fabrica: number // VALOR FÁBRICA
-  valor_fabrica_opcional?: number // VALOR FÁBRICA OPCIONAL
+  sku?: string
+  product_name: string
+  grade?: string
+  tabela_vendas_sul: number
+  variacao?: string
+  opcional?: string
+  valor_venda_opcional?: number
+  product_line: string
+  fornecedor?: string
+  cod_fornecedor?: string
+  ncm?: string
+  tabela_fabrica: number
+  valor_fabrica_opcional?: number
   sugestao_vendas?: number
-  // Legado mantido para compatibilidade
   cod_group7?: string
   bu?: string
   sheet_name?: string
@@ -482,6 +611,7 @@ export interface ImportParseSummary {
   sheetNames: string[]
   ekoCount: number
   madressenzaCount: number
+  groupedProductsCount: number
 }
 
 function normalizeHeaderToken(s: string): string {
@@ -507,14 +637,11 @@ export function parseCurrencyValue(raw: unknown): number {
   let normalized = str
   if (lastComma >= 0 && lastDot >= 0) {
     if (lastComma > lastDot) {
-      // Formato BR: 1.234,56
       normalized = str.replace(/\./g, '').replace(',', '.')
     } else {
-      // Formato US: 1,234.56
       normalized = str.replace(/,/g, '')
     }
   } else if (lastComma >= 0) {
-    // Vírgula decimal: 1234,56
     normalized = str.replace(',', '.')
   } else if (lastDot >= 0) {
     const dotCount = (str.match(/\./g) || []).length
@@ -566,7 +693,6 @@ function detectColumnMap(headerCells: string[]): ColumnMap {
     const norm = normalizeHeaderToken(rawCell)
     if (!norm) return
 
-    // Regras específicas ANTES das genéricas (evita colisão entre OPCIONAL vs VALOR VENDA OPCIONAL etc.)
     if (norm === 'ID' || norm === 'SKU' || norm === 'CODIGO SKU' || norm === 'COD SKU') {
       map.colSku = idx
     } else if (norm.includes('VALOR VENDA OPCIONAL') || norm.includes('VENDA OPCIONAL')) {
@@ -626,7 +752,6 @@ function buildParsedRowFromCells(
 
   const venda = colMap.colVenda >= 0 ? parseCurrencyValue(cells[colMap.colVenda]) : 0
   if (venda <= 0) {
-    // Regra de negócio: itens com VALOR VENDA = 0 devem ser desconsiderados na importação
     return { row: null, skippedZero: true }
   }
 
@@ -670,10 +795,21 @@ function buildParsedRowFromCells(
   }
 }
 
-/**
- * Faz o parse de um arquivo .xlsx / .xls / .csv (todas as abas) no formato novo de 13 colunas
- * ou formatos legados compatíveis, desconsiderando itens com VALOR VENDA = 0.
- */
+function countGroupedProducts(rows: ParsedImportRow[]): number {
+  const keys = new Set<string>()
+  for (const r of rows) {
+    keys.add(
+      buildProductGroupKey({
+        fornecedor: r.fornecedor,
+        bu: r.bu,
+        product_line: r.product_line,
+        name: r.product_name,
+      })
+    )
+  }
+  return keys.size
+}
+
 export function parseWorkbookImport(buffer: ArrayBuffer): ImportParseSummary {
   const wb = XLSX.read(buffer, { type: 'array' })
   const rows: ParsedImportRow[] = []
@@ -688,7 +824,6 @@ export function parseWorkbookImport(buffer: ArrayBuffer): ImportParseSummary {
     const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' })
     if (!matrix || matrix.length < 2) continue
 
-    // Encontrar linha de cabeçalho (normalmente linha 0)
     let headerIdx = -1
     let colMap: ColumnMap | null = null
     for (let r = 0; r < Math.min(5, matrix.length); r++) {
@@ -733,12 +868,10 @@ export function parseWorkbookImport(buffer: ArrayBuffer): ImportParseSummary {
     sheetNames: wb.SheetNames,
     ekoCount,
     madressenzaCount,
+    groupedProductsCount: countGroupedProducts(rows),
   }
 }
 
-/**
- * Parse detalhado de texto colado (CSV, TSV ou espaços duplos) com contagem de itens zerados ignorados.
- */
 export function parseImportTextDetailed(rawText: string): ImportParseSummary {
   const lines = rawText
     .split(/\r?\n/)
@@ -753,6 +886,7 @@ export function parseImportTextDetailed(rawText: string): ImportParseSummary {
       sheetNames: [],
       ekoCount: 0,
       madressenzaCount: 0,
+      groupedProductsCount: 0,
     }
   }
 
@@ -795,9 +929,6 @@ export function parseImportTextDetailed(rawText: string): ImportParseSummary {
       continue
     }
 
-    // Fallback posicional sem cabeçalho:
-    // Se tiver >= 11 colunas, assume a nova estrutura de 13 colunas:
-    // ID | DESCRIÇÃO | GRADE | VALOR VENDA | VARIAÇÃO | OPCIONAL | VALOR VENDA OPCIONAL | LINHA | FORNECEDOR | COD. FORNECEDOR | NCM | VALOR FÁBRICA | VALOR FÁBRICA OPCIONAL
     let row: ParsedImportRow | null = null
     if (cols.length >= 11) {
       const venda = parseCurrencyValue(cols[3])
@@ -828,7 +959,6 @@ export function parseImportTextDetailed(rawText: string): ImportParseSummary {
         bu: forn,
       }
     } else {
-      // Formatos legados de 4-7 colunas
       let sku = ''
       let name = ''
       let lineName = ''
@@ -844,7 +974,11 @@ export function parseImportTextDetailed(rawText: string): ImportParseSummary {
         fab = parseCurrencyValue(cols[2])
         sul = parseCurrencyValue(cols[3])
       } else if (cols.length === 5) {
-        if (cols[0].toUpperCase().startsWith('EKO-') || cols[0].toUpperCase().startsWith('MAD-') || cols[0].toUpperCase().startsWith('PRD-')) {
+        if (
+          cols[0].toUpperCase().startsWith('EKO-') ||
+          cols[0].toUpperCase().startsWith('MAD-') ||
+          cols[0].toUpperCase().startsWith('PRD-')
+        ) {
           sku = cols[0]
           name = cols[1] || ''
           lineName = cols[2] || ''
@@ -945,6 +1079,7 @@ export function parseImportTextDetailed(rawText: string): ImportParseSummary {
     sheetNames: ['Texto Colado'],
     ekoCount,
     madressenzaCount,
+    groupedProductsCount: countGroupedProducts(rows),
   }
 }
 
@@ -959,30 +1094,39 @@ export interface ExecuteImportOptions {
 }
 
 /**
- * Executa a importação em lote:
- * 1. Cadastra novos produtos ou atualiza existentes em bemaviv_produtos (sem duplicar linhas/grades/variações).
- * 2. Atualiza ou substitui os itens da Tabela de Preço alvo (ou cria uma nova tabela se solicitado).
+ * Executa a importação agrupando os produtos como GRADE:
+ * 1. Agrupa as linhas válidas por (FORNECEDOR | LINHA | DESCRIÇÃO):
+ *    - Produtos com múltiplas grades/variações viram 1 Produto Pai (`type: 'VARIACAO'`) com `variations`.
+ *    - Produtos de item único viram 1 Produto Simples (`type: 'SIMPLES'`).
+ * 2. Grava em lote em `bemaviv_produtos` (retornando `productSaveError` se o Supabase falhar).
+ * 3. Popula a Tabela de Preço com cada linha da grade vinculada a `(product_id, variation_id)`.
  */
 export async function executeImportToCatalogAndTable(
   rows: ParsedImportRow[],
   targetTableId: string,
   options?: ExecuteImportOptions
-): Promise<{ registeredCount: number; updatedCount: number; skippedCount: number; table: V2PriceTable }> {
-  const validRows = rows.filter((r) => Number(r.tabela_vendas_sul) > 0 && Boolean(r.product_name?.trim()))
+): Promise<{
+  registeredCount: number
+  updatedCount: number
+  skippedCount: number
+  priceItemsCount: number
+  productSaveError: string | null
+  table: V2PriceTable
+}> {
+  const validRows = rows.filter(
+    (r) => Number(r.tabela_vendas_sul) > 0 && Boolean(r.product_name?.trim())
+  )
   const skippedCount = rows.length - validRows.length
 
   const existingProducts = await listV2Products()
-
-  // Índices para evitar colisões (chave composta = FORNECEDOR | LINHA | DESCRIÇÃO | GRADE | VARIAÇÃO)
-  const bySku = new Map<string, V2Product>()
-  const byComposite = new Map<string, V2Product>()
+  const byGroupKey = new Map<string, V2Product>()
   let maxEkoSeq = 0
   let maxMadSeq = 0
 
   for (const p of existingProducts) {
+    byGroupKey.set(buildProductGroupKey(p), p)
     if (p.code_sku) {
       const upperSku = p.code_sku.toUpperCase()
-      bySku.set(upperSku, p)
       const numMatch = upperSku.match(/(\d+)$/)
       if (numMatch) {
         const n = parseInt(numMatch[1], 10)
@@ -992,106 +1136,180 @@ export async function executeImportToCatalogAndTable(
         }
       }
     }
-    byComposite.set(buildProductCompositeKey(p), p)
+  }
+
+  // Agrupar linhas da planilha por Produto Pai (FORNECEDOR | LINHA | DESCRIÇÃO)
+  const rowGroups = new Map<string, ParsedImportRow[]>()
+  for (const r of validRows) {
+    const gk = buildProductGroupKey({
+      fornecedor: r.fornecedor,
+      bu: r.bu,
+      product_line: r.product_line,
+      name: r.product_name,
+    })
+    const arr = rowGroups.get(gk)
+    if (arr) arr.push(r)
+    else rowGroups.set(gk, [r])
   }
 
   let registeredCount = 0
   let updatedCount = 0
   const toSaveBatch: V2Product[] = []
-  const importedProductsOrder: V2Product[] = []
   const nowIso = new Date().toISOString()
+  let groupIdx = 0
 
-  validRows.forEach((row, idx) => {
-    const fornecedor = normalizeFornecedor(row.fornecedor, row.bu, row.product_line, row.product_name)
-    const codFornecedor = row.cod_fornecedor || row.cod_group7 || null
-    const rowKey = buildProductCompositeKey({
-      fornecedor,
-      product_line: row.product_line,
-      name: row.product_name,
-      grade: row.grade,
-      variacao: row.variacao,
-    })
+  for (const [groupKey, groupRows] of rowGroups.entries()) {
+    const first = groupRows[0]
+    const fornecedor = normalizeFornecedor(
+      first.fornecedor,
+      first.bu,
+      first.product_line,
+      first.product_name
+    )
+    const found = byGroupKey.get(groupKey)
 
-    const found =
-      (row.sku ? bySku.get(row.sku.trim().toUpperCase()) : undefined) ||
-      byComposite.get(rowKey)
-
-    if (!found) {
+    const parentId = found?.id || `prod-${Date.now()}-${groupIdx++}`
+    let parentSku = found?.code_sku || ''
+    if (!parentSku) {
       const prefix = getSkuPrefixForFornecedor(fornecedor)
       const seq = prefix === 'MAD-PRD' ? ++maxMadSeq : ++maxEkoSeq
-      const generatedSku = row.sku?.trim() || `${prefix}-${String(seq).padStart(3, '0')}`
-      const newProduct: V2Product = {
-        id: `prod-${Date.now()}-${idx}`,
-        code_sku: generatedSku,
-        name: row.product_name.trim(),
-        type: 'SIMPLES',
-        product_line: row.product_line || 'Geral',
-        grade: row.grade || null,
-        variacao: row.variacao || null,
-        opcional_nome: row.opcional || null,
-        opcional_valor_venda: row.valor_venda_opcional ?? 0,
-        opcional_valor_fabrica: row.valor_fabrica_opcional ?? 0,
+      parentSku = `${prefix}-${String(seq).padStart(3, '0')}`
+    }
+
+    const codFornecedor =
+      groupRows.map((r) => r.cod_fornecedor || r.cod_group7).find(Boolean) ||
+      found?.cod_fornecedor ||
+      found?.cod_group7 ||
+      null
+    const ncm = groupRows.map((r) => r.ncm).find(Boolean) || found?.ncm || null
+    const opcNomePadrao =
+      groupRows.map((r) => r.opcional).find(Boolean) || found?.opcional_nome || null
+
+    const minSale = Math.min(...groupRows.map((r) => Number(r.tabela_vendas_sul) || 0))
+    const positiveCosts = groupRows.map((r) => Number(r.tabela_fabrica) || 0).filter((c) => c > 0)
+    const minCost = positiveCosts.length > 0 ? Math.min(...positiveCosts) : 0
+
+    const existingVarsMap = new Map<string, ProductVariation>()
+    if (found?.variations) {
+      for (const ev of found.variations) {
+        const vk = `${(ev.grade || ev.name || '').toUpperCase()}::${(ev.variacao || '').toUpperCase()}`
+        existingVarsMap.set(vk, ev)
+      }
+    }
+
+    const hasGrade =
+      groupRows.length > 1 ||
+      Boolean(first.grade) ||
+      Boolean(first.variacao) ||
+      found?.type === 'VARIACAO'
+
+    let productToSave: V2Product
+
+    if (groupRows.length > 1 || found?.type === 'VARIACAO') {
+      const variations: ProductVariation[] = groupRows.map((gr, vIdx) => {
+        const vk = `${(gr.grade || '').toUpperCase()}::${(gr.variacao || '').toUpperCase()}`
+        const prevVar = existingVarsMap.get(vk)
+        const label =
+          formatGradeVariacaoLabel(gr.grade, gr.variacao) || `Opção ${vIdx + 1}`
+        return {
+          id: prevVar?.id || `var-${parentId}-${vIdx + 1}`,
+          name: label,
+          sku: gr.sku?.trim() || prevVar?.sku || `${parentSku}-G${vIdx + 1}`,
+          grade: gr.grade || null,
+          variacao: gr.variacao || null,
+          cost_price: Number(gr.tabela_fabrica) || 0,
+          sale_price: Number(gr.tabela_vendas_sul) || 0,
+          opcional_nome: gr.opcional || null,
+          opcional_valor_fabrica: Number(gr.valor_fabrica_opcional) || 0,
+          opcional_valor_venda: Number(gr.valor_venda_opcional) || 0,
+        }
+      })
+
+      productToSave = {
+        id: parentId,
+        code_sku: parentSku,
+        name: first.product_name.trim(),
+        type: 'VARIACAO',
+        product_line: first.product_line || found?.product_line || 'Geral',
+        grade: `${variations.length} opções`,
+        variacao: null,
+        opcional_nome: opcNomePadrao,
+        opcional_valor_fabrica:
+          Number(groupRows.find((r) => r.valor_fabrica_opcional)?.valor_fabrica_opcional) || 0,
+        opcional_valor_venda:
+          Number(groupRows.find((r) => r.valor_venda_opcional)?.valor_venda_opcional) || 0,
         fornecedor,
         cod_fornecedor: codFornecedor,
-        ncm: row.ncm || null,
+        ncm,
         cod_group7: codFornecedor,
         bu: fornecedor,
-        unit: 'UN',
-        cost_price: row.tabela_fabrica || 0,
-        sale_price: row.tabela_vendas_sul || 0,
+        unit: found?.unit || 'UN',
+        cost_price: minCost,
+        sale_price: minSale,
+        variations,
         active: true,
-        created_at: nowIso,
+        created_at: found?.created_at || nowIso,
       }
-      bySku.set(newProduct.code_sku.toUpperCase(), newProduct)
-      byComposite.set(rowKey, newProduct)
-      toSaveBatch.push(newProduct)
-      importedProductsOrder.push(newProduct)
-      registeredCount++
     } else {
-      const updatedProduct: V2Product = {
-        ...found,
-        product_line: row.product_line || found.product_line,
-        grade: row.grade !== undefined ? row.grade || null : found.grade,
-        variacao: row.variacao !== undefined ? row.variacao || null : found.variacao,
-        opcional_nome: row.opcional !== undefined ? row.opcional || null : found.opcional_nome,
-        opcional_valor_venda:
-          row.valor_venda_opcional !== undefined ? row.valor_venda_opcional : found.opcional_valor_venda,
-        opcional_valor_fabrica:
-          row.valor_fabrica_opcional !== undefined ? row.valor_fabrica_opcional : found.opcional_valor_fabrica,
+      productToSave = {
+        id: parentId,
+        code_sku: first.sku?.trim() || parentSku,
+        name: first.product_name.trim(),
+        type: 'SIMPLES',
+        product_line: first.product_line || found?.product_line || 'Geral',
+        grade: first.grade || null,
+        variacao: first.variacao || null,
+        opcional_nome: first.opcional || null,
+        opcional_valor_fabrica: Number(first.valor_fabrica_opcional) || 0,
+        opcional_valor_venda: Number(first.valor_venda_opcional) || 0,
         fornecedor,
+        cod_fornecedor: codFornecedor,
+        ncm,
+        cod_group7: codFornecedor,
         bu: fornecedor,
-        cod_fornecedor: codFornecedor ?? found.cod_fornecedor,
-        cod_group7: codFornecedor ?? found.cod_group7,
-        ncm: row.ncm !== undefined ? row.ncm || null : found.ncm,
-        cost_price: row.tabela_fabrica > 0 ? row.tabela_fabrica : found.cost_price,
-        sale_price: row.tabela_vendas_sul > 0 ? row.tabela_vendas_sul : found.sale_price,
+        unit: found?.unit || 'UN',
+        cost_price: Number(first.tabela_fabrica) || 0,
+        sale_price: Number(first.tabela_vendas_sul) || 0,
+        variations: hasGrade ? undefined : undefined,
         active: true,
+        created_at: found?.created_at || nowIso,
       }
-      byComposite.set(rowKey, updatedProduct)
-      toSaveBatch.push(updatedProduct)
-      importedProductsOrder.push(updatedProduct)
-      updatedCount++
     }
-  })
+
+    if (found) updatedCount++
+    else registeredCount++
+
+    byGroupKey.set(groupKey, productToSave)
+    toSaveBatch.push(productToSave)
+  }
 
   if (toSaveBatch.length > 0) {
     await saveV2ProductsBatch(toSaveBatch)
   }
+  const productSaveError = lastSaveProductError
 
-  // Agora atualiza ou cria a Tabela de Preço alvo
+  // Agora monta ou atualiza a Tabela de Preço alvo expandindo cada variação em linhas vinculadas
   const tables = await listPriceTables()
   let targetTable = tables.find((t) => t.id === targetTableId) || null
 
-  if (options?.createNewTableName?.trim()) {
-    const newTblForn = options.newTableFornecedor || inferTableFornecedor(
-      importedProductsOrder.map((p) => productToPriceTableItem(p, 0, 3000))
-    )
-    const filteredForTbl =
-      newTblForn === 'AMBOS'
-        ? importedProductsOrder
-        : importedProductsOrder.filter((p) => normalizeFornecedor(p.fornecedor, p.bu) === newTblForn)
+  const buildItemsForTable = (
+    prods: V2Product[],
+    reajuste: number,
+    valorPonto: number,
+    fornFilter: PriceTableFornecedor
+  ): V2PriceTableItem[] => {
+    return prods
+      .filter(
+        (p) =>
+          fornFilter === 'AMBOS' ||
+          normalizeFornecedor(p.fornecedor, p.bu, p.product_line, p.name) === fornFilter
+      )
+      .flatMap((p) => productToPriceTableItems(p, reajuste, valorPonto))
+  }
 
-    const newItems = filteredForTbl.map((p) => productToPriceTableItem(p, 0, 3000))
+  if (options?.createNewTableName?.trim()) {
+    const newTblForn = options.newTableFornecedor || 'AMBOS'
+    const newItems = buildItemsForTable(toSaveBatch, 0, 3000, newTblForn)
     targetTable = await savePriceTable({
       name: options.createNewTableName.trim(),
       fornecedor: newTblForn,
@@ -1102,7 +1320,7 @@ export async function executeImportToCatalogAndTable(
       is_default: tables.length === 0,
     })
   } else if (!targetTable) {
-    const newItems = importedProductsOrder.map((p) => productToPriceTableItem(p, 0, 3000))
+    const newItems = buildItemsForTable(toSaveBatch, 0, 3000, 'AMBOS')
     targetTable = await savePriceTable({
       name: 'Tabela de Preço Principal 2026',
       fornecedor: 'AMBOS',
@@ -1114,45 +1332,55 @@ export async function executeImportToCatalogAndTable(
     })
   } else if (options?.replaceTableItems) {
     const tblForn = targetTable.fornecedor || 'AMBOS'
-    const filteredForTbl =
-      tblForn === 'AMBOS'
-        ? importedProductsOrder
-        : importedProductsOrder.filter((p) => normalizeFornecedor(p.fornecedor, p.bu) === tblForn)
-    const replacedItems = filteredForTbl.map((p) =>
-      productToPriceTableItem(p, targetTable!.reajuste_percent, targetTable!.valor_ponto || 0)
+    const replacedItems = buildItemsForTable(
+      toSaveBatch,
+      targetTable.reajuste_percent,
+      targetTable.valor_ponto || 0,
+      tblForn
     )
     targetTable = await savePriceTable({
       ...targetTable,
       items: replacedItems,
     })
   } else {
-    // Mescla: atualiza itens existentes da tabela com os dados novos e adiciona os novos produtos importados
-    const importedMap = new Map(importedProductsOrder.map((p) => [p.id, p]))
-    const existingIdsInTable = new Set<string>()
-
-    const updatedExistingItems = (targetTable.items || []).map((item) => {
-      existingIdsInTable.add(item.product_id)
-      const prod = importedMap.get(item.product_id)
-      if (!prod) return item
-      return productToPriceTableItem(prod, targetTable!.reajuste_percent, targetTable!.valor_ponto || 0)
-    })
-
     const tblForn = targetTable.fornecedor || 'AMBOS'
-    const newlyAddedItems = importedProductsOrder
-      .filter((p) => {
-        if (existingIdsInTable.has(p.id)) return false
-        if (tblForn === 'AMBOS') return true
-        return normalizeFornecedor(p.fornecedor, p.bu) === tblForn
-      })
-      .map((p) => productToPriceTableItem(p, targetTable!.reajuste_percent, targetTable!.valor_ponto || 0))
+    const freshImportedItems = buildItemsForTable(
+      toSaveBatch,
+      targetTable.reajuste_percent,
+      targetTable.valor_ponto || 0,
+      tblForn
+    )
+    const freshByKey = new Map<string, V2PriceTableItem>()
+    for (const fi of freshImportedItems) {
+      const k = `${fi.product_id}::${fi.variation_id || ''}::${(fi.grade || '').toUpperCase()}`
+      freshByKey.set(k, fi)
+    }
+
+    const keptKeys = new Set<string>()
+    const mergedExisting = (targetTable.items || []).map((old) => {
+      const k = `${old.product_id}::${old.variation_id || ''}::${(old.grade || '').toUpperCase()}`
+      keptKeys.add(k)
+      return freshByKey.get(k) || old
+    })
+    const remainingFresh = freshImportedItems.filter((fi) => {
+      const k = `${fi.product_id}::${fi.variation_id || ''}::${(fi.grade || '').toUpperCase()}`
+      return !keptKeys.has(k)
+    })
 
     targetTable = await savePriceTable({
       ...targetTable,
-      items: [...updatedExistingItems, ...newlyAddedItems],
+      items: [...mergedExisting, ...remainingFresh],
     })
   }
 
-  return { registeredCount, updatedCount, skippedCount, table: targetTable }
+  return {
+    registeredCount,
+    updatedCount,
+    skippedCount,
+    priceItemsCount: targetTable.items.length,
+    productSaveError,
+    table: targetTable,
+  }
 }
 
 // ─── EXPORTAÇÃO DE TABELA DE PREÇO PARA CSV ──────────────────────────────────
@@ -1217,8 +1445,6 @@ export function exportPriceTableToCSV(table: V2PriceTable): void {
   link.click()
   document.body.removeChild(link)
 }
-
-// ─── SALVAR TABELA ESTRUTURADA IMPORTADA DO PDF ─────────────────────────────
 
 export async function saveStructuredPriceTable(doc: {
   versao: string

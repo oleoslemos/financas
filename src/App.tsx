@@ -149,9 +149,11 @@ export default function App() {
           <Route path="/v2/produtos" element={<V2ProdutosPage />} />
           <Route path="/v2/tabela-preco" element={<V2TabelaPrecoPage />} />
           <Route path="/v2/pedido-compra" element={<V2PedidoCompraPage />} />
-          <Route path="/v2/propostas-vendas" element={<V2PedidoVendasPage />} />
-          <Route path="/v2/pedido-vendas" element={<Navigate to="/v2/propostas-vendas" replace />} />
-          <Route path="/v2/pedido-vendas-distribuidor" element={<Navigate to="/v2/propostas-vendas" replace />} />
+          <Route path="/v2/propostas" element={<V2PedidoVendasPage modo="propostas" />} />
+          <Route path="/v2/pedidos-venda" element={<V2PedidoVendasPage modo="pedidos" />} />
+          <Route path="/v2/propostas-vendas" element={<Navigate to="/v2/propostas" replace />} />
+          <Route path="/v2/pedido-vendas" element={<Navigate to="/v2/pedidos-venda" replace />} />
+          <Route path="/v2/pedido-vendas-distribuidor" element={<Navigate to="/v2/pedidos-venda" replace />} />
           <Route path="/v2/estoque" element={<V2EstoquePage />} />
           <Route path="/v2/configuracoes" element={<V2SettingsPage />} />
           <Route path="/v2/contas-pagar" element={<V2ContasPagarPage />} />

@@ -772,7 +772,7 @@ export function V2CrmPage() {
 
                   <button
                     type="button"
-                    onClick={() => navigate('/v2/propostas-vendas')}
+                    onClick={() => navigate('/v2/pedidos-venda')}
                     className="w-full rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 py-2.5 text-xs font-bold uppercase tracking-wider transition-all cursor-pointer shadow-xs active:scale-95"
                   >
                     Ver Pedidos em Aberto
