@@ -26,7 +26,12 @@ import {
   PedidoVendaItem,
 } from '../../services/v2PedidoVendasService'
 import { listPriceTables, V2PriceTable } from '../../services/v2TabelaPrecoService'
-import { listV2Products, V2Product } from '../../services/v2ProdutosService'
+import {
+  listV2Products,
+  V2Product,
+  getProductFullLabel,
+  normalizeFornecedor,
+} from '../../services/v2ProdutosService'
 import { fetchClients, createClient, BemAvivClient } from '../../services/v2ClientesService'
 import { getCommercialRules, CommercialRules, DEFAULT_COMMERCIAL_RULES } from '../../services/v2CommercialRulesService'
 import { getCurrentV2User } from '../../services/v2AuthService'
@@ -270,28 +275,61 @@ export function V2OrcamentoFormPage() {
     if (!activeTable || !activeTable.items) return []
     if (!productSearch.trim()) return []
 
-    const q = productSearch.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    const norm = (v?: string | null) =>
+      (v || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    const q = norm(productSearch)
     return activeTable.items.filter((item) => {
       const prod = productsMap.get(item.product_id)
-      const nome = (item.product_name || prod?.name || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-      const sku = (item.sku || prod?.code_sku || '').toLowerCase()
-      const linha = (item.product_line || prod?.product_line || '').toLowerCase()
-      return nome.includes(q) || sku.includes(q) || linha.includes(q)
+      const nome = norm(item.product_name || prod?.name)
+      const sku = norm(item.sku || prod?.code_sku)
+      const linha = norm(item.product_line || prod?.product_line)
+      const grade = norm(item.grade || prod?.grade)
+      const variacao = norm(item.variacao || prod?.variacao)
+      const opcional = norm(item.opcional || prod?.opcional_nome)
+      const forn = norm(item.fornecedor || prod?.fornecedor || item.bu || prod?.bu)
+      return (
+        nome.includes(q) ||
+        sku.includes(q) ||
+        linha.includes(q) ||
+        grade.includes(q) ||
+        variacao.includes(q) ||
+        opcional.includes(q) ||
+        forn.includes(q)
+      )
     })
   }, [activeTable, productSearch, productsMap])
 
   // 5. Item actions
-  const handleAddItem = (priceItem: V2PriceTable['items'][0]) => {
+  const handleAddItem = (priceItem: V2PriceTable['items'][0], withOpcional: boolean = false) => {
+    const prod = productsMap.get(priceItem.product_id)
+    const baseName = getProductFullLabel({
+      name: priceItem.product_name || prod?.name || 'Produto',
+      grade: priceItem.grade ?? prod?.grade,
+      variacao: priceItem.variacao ?? prod?.variacao,
+    })
+    const opcionalNome = priceItem.opcional || prod?.opcional_nome
+    const opcVendaSug =
+      Number(priceItem.sugestao_vendas_opcional) || Number(priceItem.valor_venda_opcional) || 0
+    const opcVendaMin = Number(priceItem.valor_venda_opcional) || 0
+    const opcFabrica = Number(priceItem.valor_fabrica_opcional) || 0
+
+    const displayName =
+      withOpcional && opcionalNome ? `${baseName} + ${opcionalNome}` : baseName
+    const itemKeyId = withOpcional ? `${priceItem.product_id}::OPC` : priceItem.product_id
+
     setItems((prev) => {
-      const existing = prev.find((it) => it.produto_id === priceItem.product_id)
-      const prod = productsMap.get(priceItem.product_id)
-      const unitPrice = priceItem.sugestao_vendas || priceItem.tabela_vendas_sul || 0
-      const precoFabrica = priceItem.tabela_fabrica || prod?.cost_price || 0
-      const precoVendaMin = priceItem.tabela_vendas_sul || 0
+      const existing = prev.find((it) => it.produto_id === itemKeyId)
+      const baseUnitPrice = priceItem.sugestao_vendas || priceItem.tabela_vendas_sul || 0
+      const baseFabrica = priceItem.tabela_fabrica || prod?.cost_price || 0
+      const baseVendaMin = priceItem.tabela_vendas_sul || 0
+
+      const unitPrice = withOpcional ? baseUnitPrice + opcVendaSug : baseUnitPrice
+      const precoFabrica = withOpcional ? baseFabrica + opcFabrica : baseFabrica
+      const precoVendaMin = withOpcional ? baseVendaMin + opcVendaMin : baseVendaMin
 
       if (existing) {
         return prev.map((it) => {
-          if (it.produto_id === priceItem.product_id) {
+          if (it.produto_id === itemKeyId) {
             const novaQtd = it.quantidade + 1
             const total = novaQtd * it.preco_unitario
             return { ...it, quantidade: novaQtd, total }
@@ -303,8 +341,8 @@ export function V2OrcamentoFormPage() {
       return [
         ...prev,
         {
-          produto_id: priceItem.product_id,
-          produto_nome: priceItem.product_name || prod?.name || 'Produto',
+          produto_id: itemKeyId,
+          produto_nome: displayName,
           quantidade: 1,
           preco_tabela: unitPrice,
           preco_unitario: unitPrice,
@@ -564,11 +602,23 @@ export function V2OrcamentoFormPage() {
   }
 
   const getItemPricing = (it: PedidoVendaItem) => {
-    const itemTbl = activeTable?.items?.find((ti) => ti.product_id === it.produto_id)
-    const prod = productsMap.get(it.produto_id)
-    const precoFabrica = it.preco_fabrica || Number(itemTbl?.tabela_fabrica) || Number(prod?.cost_price) || 0
-    const precoVendaMin = it.preco_venda_minimo || Number(itemTbl?.tabela_vendas_sul) || 0
-    const precoRef = it.preco_tabela || Number(itemTbl?.sugestao_vendas) || it.preco_unitario || 0
+    const isOpc = (it.produto_id || '').endsWith('::OPC')
+    const baseProdId = (it.produto_id || '').replace(/::OPC$/, '')
+    const itemTbl = activeTable?.items?.find((ti) => ti.product_id === baseProdId)
+    const prod = productsMap.get(baseProdId)
+    const tblFab =
+      (Number(itemTbl?.tabela_fabrica) || Number(prod?.cost_price) || 0) +
+      (isOpc ? Number(itemTbl?.valor_fabrica_opcional) || 0 : 0)
+    const tblMin =
+      (Number(itemTbl?.tabela_vendas_sul) || 0) +
+      (isOpc ? Number(itemTbl?.valor_venda_opcional) || 0 : 0)
+    const tblSug =
+      (Number(itemTbl?.sugestao_vendas) || 0) +
+      (isOpc ? Number(itemTbl?.sugestao_vendas_opcional) || Number(itemTbl?.valor_venda_opcional) || 0 : 0)
+
+    const precoFabrica = it.preco_fabrica || tblFab
+    const precoVendaMin = it.preco_venda_minimo || tblMin
+    const precoRef = it.preco_tabela || tblSug || it.preco_unitario || 0
     const maxDescontoValor = Math.max(0, precoRef - precoVendaMin)
     const maxDescontoPerc = precoRef > 0 && precoVendaMin > 0 ? (maxDescontoValor / precoRef) * 100 : 0
     const precoEfetivo = precoRef * (1 - (it.desconto_percentual || 0) / 100)
@@ -823,36 +873,75 @@ export function V2OrcamentoFormPage() {
             </div>
 
             <div className="space-y-1.5 max-h-[360px] overflow-y-auto divide-y divide-slate-100">
-              {availableProducts.slice(0, 40).map((pItem) => {
+              {availableProducts.slice(0, 40).map((pItem, idx) => {
                 const prod = productsMap.get(pItem.product_id)
                 const price = pItem.sugestao_vendas || pItem.tabela_vendas_sul || 0
+                const forn = normalizeFornecedor(
+                  pItem.fornecedor || prod?.fornecedor,
+                  pItem.bu || prod?.bu,
+                  pItem.product_line || prod?.product_line,
+                  pItem.product_name || prod?.name
+                )
+                const grade = pItem.grade || prod?.grade
+                const variacao = pItem.variacao || prod?.variacao
+                const opcionalNome = pItem.opcional || prod?.opcional_nome
+                const opcPrice =
+                  Number(pItem.sugestao_vendas_opcional) || Number(pItem.valor_venda_opcional) || 0
 
                 return (
                   <div
-                    key={pItem.product_id}
+                    key={`${pItem.product_id}-${idx}`}
                     className="pt-2 flex items-center justify-between gap-2 hover:bg-slate-50/70 p-2 rounded-xl transition"
                   >
                     <div className="min-w-0 flex-1">
                       <div className="text-xs font-bold text-slate-900 truncate">
                         {pItem.product_name || prod?.name}
+                        {grade ? ` — ${grade}` : ''}
+                        {variacao ? ` (${variacao})` : ''}
                       </div>
-                      <div className="text-[10px] text-slate-400 flex items-center gap-2">
+                      <div className="text-[10px] text-slate-400 flex items-center gap-1.5 flex-wrap">
+                        <span
+                          className={`px-1 py-0.2 rounded font-bold ${
+                            forn === 'MADRESSENZA'
+                              ? 'bg-amber-50 text-amber-800'
+                              : 'bg-sky-50 text-[#0D6BAF]'
+                          }`}
+                        >
+                          {forn}
+                        </span>
                         <span className="font-mono">{pItem.sku || prod?.code_sku}</span>
                         {pItem.product_line && <span>• {pItem.product_line}</span>}
                       </div>
+                      {opcionalNome && opcPrice > 0 && (
+                        <div className="text-[10px] text-emerald-700 font-semibold truncate">
+                          + {opcionalNome}: +{formatBRL(opcPrice)}
+                        </div>
+                      )}
                     </div>
-                    
-                    <div className="text-right shrink-0">
+
+                    <div className="text-right shrink-0 flex flex-col items-end gap-1">
                       <div className="text-xs font-black text-[#0D6BAF] tabular-nums">
                         {formatBRL(price)}
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => handleAddItem(pItem)}
-                        className="mt-1 px-3 py-1 rounded-lg bg-sky-50 text-[#0D6BAF] hover:bg-[#0D6BAF] hover:text-white border border-sky-100 text-[11px] font-bold transition active:scale-95"
-                      >
-                        + Adicionar
-                      </button>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => handleAddItem(pItem, false)}
+                          className="!w-auto px-2.5 py-1 rounded-lg bg-sky-50 text-[#0D6BAF] hover:bg-[#0D6BAF] hover:text-white border border-sky-100 text-[11px] font-bold transition active:scale-95"
+                        >
+                          + Adicionar
+                        </button>
+                        {opcionalNome && opcPrice > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => handleAddItem(pItem, true)}
+                            className="!w-auto px-2 py-1 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-600 hover:text-white border border-emerald-200 text-[10px] font-bold transition active:scale-95"
+                            title={`Adicionar com ${opcionalNome} (${formatBRL(price + opcPrice)})`}
+                          >
+                            + c/ Opc.
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 )

@@ -234,9 +234,10 @@ export function V2PainelVendasPage() {
 
   const resolveItemMeta = useCallback(
     (item: PedidoVendaItem, pedido: PedidoVenda) => {
+      const baseProductId = (item.produto_id || '').replace(/::OPC$/, '')
       const nameKey = (item.produto_nome || '').trim().toLowerCase()
       const prod =
-        (item.produto_id ? catalogIndex.productsById.get(item.produto_id) : undefined) ||
+        (baseProductId ? catalogIndex.productsById.get(baseProductId) : undefined) ||
         (nameKey ? catalogIndex.productsByName.get(nameKey) : undefined)
 
       const orderTable =
@@ -248,12 +249,12 @@ export function V2PainelVendasPage() {
 
       const orderTblItem = orderTable?.items?.find(
         (ti) =>
-          (item.produto_id && ti.product_id === item.produto_id) ||
+          (baseProductId && ti.product_id === baseProductId) ||
           (nameKey && ti.product_name?.trim().toLowerCase() === nameKey)
       )
 
       const fallbackTblEntry =
-        (item.produto_id ? catalogIndex.globalTableItemsById.get(item.produto_id) : undefined) ||
+        (baseProductId ? catalogIndex.globalTableItemsById.get(baseProductId) : undefined) ||
         (nameKey ? catalogIndex.globalTableItemsByName.get(nameKey) : undefined)
 
       const tblItem = orderTblItem || fallbackTblEntry?.item
@@ -263,7 +264,7 @@ export function V2PainelVendasPage() {
         0
 
       const buCategory = normalizeBuCategory(
-        tblItem?.bu ?? prod?.bu,
+        tblItem?.fornecedor ?? tblItem?.bu ?? prod?.fornecedor ?? prod?.bu,
         tblItem?.product_line ?? prod?.product_line,
         item.produto_nome
       )

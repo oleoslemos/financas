@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
 import { Search, X, Lock, Tag, AlertCircle, RefreshCw, WifiOff, LayoutGrid, Table } from 'lucide-react'
-import { listPriceTables, V2PriceTable } from '../../services/v2TabelaPrecoService'
-import { listV2Products, V2Product } from '../../services/v2ProdutosService'
+import { listPriceTables, V2PriceTable, isMadressenzaItem } from '../../services/v2TabelaPrecoService'
+import { listV2Products, V2Product, normalizeFornecedor, FornecedorTipo } from '../../services/v2ProdutosService'
 import { getCurrentV2User } from '../../services/v2AuthService'
 import { listRolesConfig } from '../../services/v2PermissionsService'
 
@@ -18,7 +18,8 @@ export function V2OrcamentoTabelaPrecoPage() {
   // Modo de visualização: 'cards' para mobile ou 'table' para tabela
   const [viewMode, setViewMode] = useState<'cards' | 'table'>('cards')
 
-  // Search state
+  // Search & Supplier filter state
+  const [filterFornecedor, setFilterFornecedor] = useState<'TODOS' | FornecedorTipo>('TODOS')
   const [isSearchOpen, setIsSearchOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [debouncedQuery, setDebouncedQuery] = useState('')
@@ -75,7 +76,9 @@ export function V2OrcamentoTabelaPrecoPage() {
           setCachedTime(parsed.cachedAt)
           setLoading(false)
         }
-      } catch {}
+      } catch {
+        // ignore cache read error
+      }
 
       // 3. Fetch remote / current data
       try {
@@ -97,7 +100,9 @@ export function V2OrcamentoTabelaPrecoPage() {
           setCachedTime(nowStr)
           try {
             localStorage.setItem(CACHE_KEY, JSON.stringify({ table: active, cachedAt: nowStr }))
-          } catch {}
+          } catch {
+        // ignore cache read error
+      }
         }
       } catch (err) {
         console.error('Erro ao carregar tabela de preço:', err)
@@ -121,21 +126,42 @@ export function V2OrcamentoTabelaPrecoPage() {
 
   const filteredItems = useMemo(() => {
     if (!activeTable || !activeTable.items) return []
-    if (!debouncedQuery.trim()) return activeTable.items
-
-    const q = normalize(debouncedQuery)
+    const q = normalize(debouncedQuery.trim())
 
     return activeTable.items.filter((item) => {
       const prod = productsMap.get(item.product_id)
+      const forn = normalizeFornecedor(
+        item.fornecedor || prod?.fornecedor,
+        item.bu || prod?.bu,
+        item.product_line || prod?.product_line,
+        item.product_name || prod?.name
+      )
+      if (filterFornecedor !== 'TODOS' && forn !== filterFornecedor) return false
+      if (!q) return true
+
       const nome = normalize(item.product_name || prod?.name || '')
       const sku = normalize(item.sku || prod?.code_sku || '')
       const linha = normalize(item.product_line || prod?.product_line || '')
+      const grade = normalize(item.grade || prod?.grade || '')
+      const variacao = normalize(item.variacao || prod?.variacao || '')
+      const opcional = normalize(item.opcional || prod?.opcional_nome || '')
+      const codForn = normalize(item.cod_fornecedor || prod?.cod_fornecedor || '')
       const modelo = normalize(prod?.model || '')
       const categoria = normalize(prod?.category || '')
 
-      return nome.includes(q) || sku.includes(q) || linha.includes(q) || modelo.includes(q) || categoria.includes(q)
+      return (
+        nome.includes(q) ||
+        sku.includes(q) ||
+        linha.includes(q) ||
+        grade.includes(q) ||
+        variacao.includes(q) ||
+        opcional.includes(q) ||
+        codForn.includes(q) ||
+        modelo.includes(q) ||
+        categoria.includes(q)
+      )
     })
-  }, [activeTable, debouncedQuery, productsMap])
+  }, [activeTable, debouncedQuery, filterFornecedor, productsMap])
 
   if (loading && !activeTable) {
     return (
@@ -260,6 +286,28 @@ export function V2OrcamentoTabelaPrecoPage() {
 
         </div>
 
+        {/* ── FILTRO FORNECEDOR: TODOS / EKO'7 / MADRESSENZA ── */}
+        <div className="flex flex-wrap items-center gap-1.5 pt-1">
+          {(['TODOS', "EKO'7", 'MADRESSENZA'] as const).map((forn) => (
+            <button
+              key={forn}
+              type="button"
+              onClick={() => setFilterFornecedor(forn)}
+              className={`!w-auto px-3 py-1.5 rounded-xl text-xs font-black border transition ${
+                filterFornecedor === forn
+                  ? forn === 'MADRESSENZA'
+                    ? '!bg-amber-600 !text-white !border-amber-600'
+                    : forn === "EKO'7"
+                    ? '!bg-[#0D6BAF] !text-white !border-[#0D6BAF]'
+                    : '!bg-slate-900 !text-white !border-slate-900'
+                  : '!bg-slate-50 !text-slate-600 !border-slate-200 hover:!bg-slate-100'
+              }`}
+            >
+              {forn === 'TODOS' ? 'Todos' : forn}
+            </button>
+          ))}
+        </div>
+
         {/* ── BARRA DE PESQUISA EXPANSÍVEL (DEBOUNCE 150ms) ── */}
         {isSearchOpen && (
           <div className="pt-2 border-t border-slate-100 flex items-center gap-2 transition-all animate-in fade-in slide-in-from-top-1">
@@ -306,14 +354,41 @@ export function V2OrcamentoTabelaPrecoPage() {
               const sku = item.sku || prod?.code_sku || '—'
               const nome = item.product_name || prod?.name || 'Produto sem descrição'
               const linha = item.product_line || prod?.product_line
+              const grade = item.grade || prod?.grade
+              const variacao = item.variacao || prod?.variacao
+              const opcional = item.opcional || prod?.opcional_nome
+              const sugOpc = item.sugestao_vendas_opcional || item.valor_venda_opcional || prod?.opcional_valor_venda || 0
+              const forn = normalizeFornecedor(item.fornecedor || prod?.fornecedor, item.bu || prod?.bu, linha, nome)
+              const isMad = isMadressenzaItem({ ...item, fornecedor: forn, product_line: linha, product_name: nome })
 
               return (
                 <div
-                  key={item.product_id || index}
+                  key={`${item.product_id}-${index}`}
                   className="bg-white rounded-2xl p-4 border border-slate-200/90 shadow-2xs space-y-3 hover:border-slate-300 transition"
                 >
-                  {/* Linha Superior: Nome do Produto e Linha */}
+                  {/* Linha Superior: Nome do Produto, Grade, Variação e Linha */}
                   <div className="space-y-1">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[9px] font-black border ${
+                          isMad
+                            ? 'bg-amber-50 text-amber-800 border-amber-200'
+                            : 'bg-sky-50 text-[#0D6BAF] border-sky-200'
+                        }`}
+                      >
+                        {forn}
+                      </span>
+                      {grade && (
+                        <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-100 text-slate-700">
+                          {grade}
+                        </span>
+                      )}
+                      {variacao && (
+                        <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-50 text-indigo-700">
+                          Var: {variacao}
+                        </span>
+                      )}
+                    </div>
                     <h3 className="font-bold text-slate-900 text-sm leading-snug">
                       {nome}
                     </h3>
@@ -326,6 +401,11 @@ export function V2OrcamentoTabelaPrecoPage() {
                         </>
                       )}
                     </div>
+                    {opcional && (
+                      <div className="text-[11px] font-semibold text-emerald-700">
+                        + {opcional}{sugOpc > 0 ? ` (${formatBRL(sugOpc)})` : ''}
+                      </div>
+                    )}
                   </div>
 
                   {/* Linha de Preços: Legível e sem cortes no smartphone */}
@@ -333,7 +413,7 @@ export function V2OrcamentoTabelaPrecoPage() {
                     {/* Vendas Sul (Piso) */}
                     <div className="space-y-0.5">
                       <div className="text-[10px] font-bold uppercase text-slate-400 tracking-wider">
-                        Vendas Sul (Piso)
+                        Valor Venda (Piso)
                       </div>
                       <div className="text-sm font-bold text-slate-700 tabular-nums">
                         {formatBRL(item.tabela_vendas_sul)}
@@ -353,9 +433,9 @@ export function V2OrcamentoTabelaPrecoPage() {
                       <div className="text-base sm:text-lg font-black text-[#0D6BAF] tabular-nums">
                         {formatBRL(item.sugestao_vendas)}
                       </div>
-                      {item.ponto != null && (
+                      {!isMad && item.ponto != null && (
                         <div className="text-[10px] text-slate-400 font-mono">
-                          Ponto: {item.ponto.toFixed(3)}
+                          Ponto: {item.ponto.toFixed(5)}
                         </div>
                       )}
                     </div>
@@ -409,23 +489,38 @@ export function V2OrcamentoTabelaPrecoPage() {
                     const sku = item.sku || prod?.code_sku || '—'
                     const nome = item.product_name || prod?.name || 'Produto sem descrição'
                     const linha = item.product_line || prod?.product_line
+                    const grade = item.grade || prod?.grade
+                    const variacao = item.variacao || prod?.variacao
+                    const opcional = item.opcional || prod?.opcional_nome
+                    const forn = normalizeFornecedor(item.fornecedor || prod?.fornecedor, item.bu || prod?.bu, linha, nome)
+                    const isMad = isMadressenzaItem({ ...item, fornecedor: forn, product_line: linha, product_name: nome })
 
                     return (
                       <tr
-                        key={item.product_id || index}
+                        key={`${item.product_id}-${index}`}
                         className="hover:bg-slate-50/80 transition-colors h-[56px]"
                       >
                         {/* Coluna 1: Produto (sem sticky para não cobrir valores no smartphone) */}
                         <td className="py-2.5 px-4">
                           <div className="font-bold text-slate-900 leading-snug">
                             {nome}
+                            {grade ? ` — ${grade}` : ''}
+                            {variacao ? ` (${variacao})` : ''}
                           </div>
-                          <div className="flex items-center gap-2 text-[11px] text-slate-400 font-medium mt-0.5">
+                          <div className="flex items-center gap-2 text-[11px] text-slate-400 font-medium mt-0.5 flex-wrap">
+                            <span className="font-bold text-[10px] text-slate-600">{forn}</span>
+                            <span>•</span>
                             <span className="font-mono text-slate-500 font-semibold">{sku}</span>
                             {linha && (
                               <>
                                 <span>•</span>
                                 <span>{linha}</span>
+                              </>
+                            )}
+                            {opcional && (
+                              <>
+                                <span>•</span>
+                                <span className="text-emerald-700">+ {opcional}</span>
                               </>
                             )}
                           </div>
@@ -450,7 +545,7 @@ export function V2OrcamentoTabelaPrecoPage() {
 
                         {/* Ponto */}
                         <td className="py-2.5 px-3 text-right text-slate-500 tabular-nums font-semibold">
-                          {item.ponto != null ? item.ponto.toFixed(5) : '—'}
+                          {isMad ? '0,00000' : item.ponto != null ? item.ponto.toFixed(5) : '—'}
                         </td>
                       </tr>
                     )
