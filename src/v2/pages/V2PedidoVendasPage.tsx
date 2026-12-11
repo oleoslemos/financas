@@ -46,6 +46,8 @@ import {
   excluirPedidoVenda,
   syncPedidosVendaComSupabase,
   getOrcamentosDaProposta,
+  getDataReferenciaPedido,
+  calcDiasEntrePropostaEAprovacao,
   PedidoVenda,
   PedidoVendaItem,
   OrcamentoProposta,
@@ -367,6 +369,15 @@ export function V2PedidoVendasPage({ modo = 'propostas' }: V2PedidoVendasPagePro
   const [dataEntregaEfetiva, setDataEntregaEfetiva] = useState(() => dataHoje)
   const [salvandoEntrega, setSalvandoEntrega] = useState(false)
 
+  // State: Modal de Confirmação de Proposta / Pedido com Data de Aprovação
+  const [confirmModalData, setConfirmModalData] = useState<{
+    proposta: PedidoVenda
+    orcamento?: OrcamentoProposta
+    cancelIds?: string[]
+  } | null>(null)
+  const [confirmDataAprovacao, setConfirmDataAprovacao] = useState(() => dataHoje)
+  const [confirmandoPedido, setConfirmandoPedido] = useState(false)
+
   // State: Form (Novo / Edição)
   const [pedidoEdicao, setPedidoEdicao] = useState<PedidoVenda | null>(null)
   const [formCanal, setFormCanal] = useState<CanalVenda>('distribuicao')
@@ -543,9 +554,10 @@ export function V2PedidoVendasPage({ modo = 'propostas' }: V2PedidoVendasPagePro
         return false
       }
 
-      if (p.dataEmissao) {
-        const anoPed = p.dataEmissao.slice(0, 4)
-        const mesPed = p.dataEmissao.slice(5, 7)
+      const refData = getDataReferenciaPedido(p)
+      if (refData) {
+        const anoPed = refData.slice(0, 4)
+        const mesPed = refData.slice(5, 7)
         if (Number(anoPed) !== filtroAno) return false
         if (mesPed !== filtroMesNum) return false
       }
@@ -575,9 +587,10 @@ export function V2PedidoVendasPage({ modo = 'propostas' }: V2PedidoVendasPagePro
       cancelado: 0,
     }
     for (const p of pedidosDoModo) {
-      if (p.dataEmissao) {
-        const anoPed = p.dataEmissao.slice(0, 4)
-        const mesPed = p.dataEmissao.slice(5, 7)
+      const refData = getDataReferenciaPedido(p)
+      if (refData) {
+        const anoPed = refData.slice(0, 4)
+        const mesPed = refData.slice(5, 7)
         if (Number(anoPed) !== filtroAno || mesPed !== filtroMesNum) continue
       }
       if (p.status !== 'cancelado') {
@@ -606,9 +619,10 @@ export function V2PedidoVendasPage({ modo = 'propostas' }: V2PedidoVendasPagePro
     let entregueCount = 0
 
     for (const p of pedidos) {
-      if (p.dataEmissao) {
-        const anoPed = p.dataEmissao.slice(0, 4)
-        const mesPed = p.dataEmissao.slice(5, 7)
+      const refData = getDataReferenciaPedido(p)
+      if (refData) {
+        const anoPed = refData.slice(0, 4)
+        const mesPed = refData.slice(5, 7)
         if (Number(anoPed) !== filtroAno || mesPed !== filtroMesNum) continue
       }
       if (p.status === 'proposta') {
@@ -1037,70 +1051,56 @@ export function V2PedidoVendasPage({ modo = 'propostas' }: V2PedidoVendasPagePro
     setViewMode('formulario')
   }
 
-  // Confirmar um orçamento específico de uma Proposta (envia para Pedidos de Venda)
+  // Abrir modal para confirmar data de aprovação ao converter Proposta em Pedido
   const handleConfirmarOrcamentoDaProposta = async (propostaId: string, orcamentoId: string) => {
     const proposta = pedidos.find((p) => p.id === propostaId)
     if (!proposta) return
     const orcs = getOrcamentosDaProposta(proposta)
     const orc = orcs.find((o) => o.id === orcamentoId) || orcs[0]
-    const numFormatado = formatarNumeroVendaExibicao(proposta.numero)
-
-    const confirmMsg =
-      orcs.length > 1 && orc
-        ? `Deseja confirmar "${orc.nome}" (${formatarMoeda(orc.total)}) da proposta ${numFormatado}?\n\nA proposta será convertida em um Pedido de Venda oficial no menu Pedidos de Venda.`
-        : `Deseja confirmar a proposta ${numFormatado} (${formatarMoeda(proposta.total)}) e enviá-la para Pedidos de Venda?`
-
-    if (!confirm(confirmMsg)) return
-
-    const res = await aprovarPedidoVenda(propostaId, orc?.id)
-    if (res.ok) {
-      await loadData()
-      setIsCompareModalOpen(false)
-      setComparePropostaAlvo(null)
-      setVisualizandoPedido(null)
-    } else {
-      alert(res.erro)
-    }
+    setConfirmDataAprovacao(dataHoje)
+    setConfirmModalData({
+      proposta,
+      orcamento: orc,
+    })
   }
 
-  // Ações de fluxo de status (compatível com comparação entre propostas distintas)
+  // Abrir modal para confirmar data de aprovação (fluxo de lista, drawer ou comparação entre propostas)
   const handleAprovar = async (id: string, cancelIds?: string[]) => {
     const pedidoAprovado = pedidos.find((p) => p.id === id)
-    const numFormatado = pedidoAprovado ? formatarNumeroVendaExibicao(pedidoAprovado.numero) : ''
+    if (!pedidoAprovado) return
+    setConfirmDataAprovacao(dataHoje)
+    setConfirmModalData({
+      proposta: pedidoAprovado,
+      cancelIds,
+    })
+  }
 
-    const temOutros = cancelIds && cancelIds.length > 0
-    let confirmMsg = `Deseja confirmar a proposta ${numFormatado} e enviá-la para Pedidos de Venda?`
-
-    if (temOutros) {
-      const outrosNumeros = cancelIds
-        .map((cId) => {
-          const p = pedidos.find((item) => item.id === cId)
-          return p ? formatarNumeroVendaExibicao(p.numero) : cId
-        })
-        .join(', ')
-
-      confirmMsg = `Deseja confirmar a proposta ${numFormatado}?\n\nAs demais propostas comparadas (${outrosNumeros}) serão automaticamente canceladas e arquivadas para consulta na guia "Canceladas".`
-    }
-
-    if (!confirm(confirmMsg)) return
-
-    const res = await aprovarPedidoVenda(id)
-    if (res.ok) {
-      if (temOutros) {
-        for (const cancelId of cancelIds) {
-          try {
-            await cancelarPedidoVenda(cancelId)
-          } catch (err) {
-            console.error(`Erro ao cancelar proposta comparada ${cancelId}:`, err)
+  const handleExecutarConfirmacaoProposta = async () => {
+    if (!confirmModalData || !confirmDataAprovacao || confirmandoPedido) return
+    setConfirmandoPedido(true)
+    try {
+      const { proposta, orcamento, cancelIds } = confirmModalData
+      const res = await aprovarPedidoVenda(proposta.id, orcamento?.id, confirmDataAprovacao)
+      if (res.ok) {
+        if (cancelIds && cancelIds.length > 0) {
+          for (const cancelId of cancelIds) {
+            try {
+              await cancelarPedidoVenda(cancelId)
+            } catch (err) {
+              console.error(`Erro ao cancelar proposta comparada ${cancelId}:`, err)
+            }
           }
         }
+        await loadData()
+        setConfirmModalData(null)
+        setIsCompareModalOpen(false)
+        setComparePropostaAlvo(null)
+        setVisualizandoPedido(null)
+      } else {
+        alert(res.erro)
       }
-
-      await loadData()
-      setIsCompareModalOpen(false)
-      setVisualizandoPedido(null)
-    } else {
-      alert(res.erro)
+    } finally {
+      setConfirmandoPedido(false)
     }
   }
 
@@ -3248,7 +3248,16 @@ export function V2PedidoVendasPage({ modo = 'propostas' }: V2PedidoVendasPagePro
 
                       {/* Data */}
                       <td className="px-4 py-4 font-medium text-slate-500">
-                        {formatarData(p.dataEmissao)}
+                        <div>{formatarData(getDataReferenciaPedido(p))}</div>
+                        {p.dataAprovacao && p.dataEmissao && (p.status === 'aprovado' || p.status === 'faturado' || p.status === 'entregue') && (
+                          <div className="text-[10px] text-slate-400 font-normal mt-0.5">
+                            Prop: {formatarData(p.dataEmissao)}
+                            {(() => {
+                              const dias = calcDiasEntrePropostaEAprovacao(p.dataEmissao, p.dataAprovacao)
+                              return dias !== null ? ` · ${dias}d` : ''
+                            })()}
+                          </div>
+                        )}
                       </td>
 
                       {/* Canal */}
@@ -3427,6 +3436,18 @@ export function V2PedidoVendasPage({ modo = 'propostas' }: V2PedidoVendasPagePro
                     <p className="text-[11px] text-white/70 mt-0.5">
                       Canal: {visualizandoPedido.canal === 'distribuicao' ? 'Distribuição' : 'Representação'} · Emissão:{' '}
                       {formatarData(visualizandoPedido.dataEmissao)}
+                      {visualizandoPedido.dataAprovacao && (
+                        <>
+                          {' '}· Aprovado: {formatarData(visualizandoPedido.dataAprovacao)}
+                          {(() => {
+                            const dias = calcDiasEntrePropostaEAprovacao(
+                              visualizandoPedido.dataEmissao,
+                              visualizandoPedido.dataAprovacao
+                            )
+                            return dias !== null ? ` (${dias}d)` : ''
+                          })()}
+                        </>
+                      )}
                       {orcConfirmadoNome ? ` · ${orcConfirmadoNome}` : ''}
                     </p>
                   </div>
@@ -3931,6 +3952,151 @@ Opções de Pagamento:
           </div>
         </div>
       )}
+
+      {/* Modal: Confirmação de Proposta / Data de Aprovação */}
+      {confirmModalData && (() => {
+        const { proposta, orcamento, cancelIds } = confirmModalData
+        const numFormatado = formatarNumeroVendaExibicao(proposta.numero)
+        const valorExibicao = orcamento ? orcamento.total : proposta.total
+        const diasCiclo = calcDiasEntrePropostaEAprovacao(proposta.dataEmissao, confirmDataAprovacao)
+        const mesesNomes = [
+          'Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho',
+          'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro',
+        ]
+        const mesIdx = Number(confirmDataAprovacao?.slice(5, 7)) - 1
+        const anoComp = confirmDataAprovacao?.slice(0, 4)
+        const competenciaLabel =
+          mesIdx >= 0 && mesIdx < 12 && anoComp
+            ? `${mesesNomes[mesIdx]}/${anoComp}`
+            : '—'
+        const outrosNumeros = (cancelIds || []).map((cId) => {
+          const item = pedidos.find((x) => x.id === cId)
+          return item ? formatarNumeroVendaExibicao(item.numero) : cId
+        })
+
+        return (
+          <div className="fixed inset-0 z-[110] flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4">
+            <div className="w-full max-w-lg rounded-2xl bg-white shadow-2xl border border-slate-200 overflow-hidden animate-in fade-in zoom-in-95 duration-200">
+              {/* Header */}
+              <div className="flex items-center justify-between bg-emerald-700 px-5 py-4 text-white">
+                <div className="flex items-center gap-2.5">
+                  <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-white/15">
+                    <CheckCircle size={20} />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-black uppercase tracking-wide">
+                      Confirmar Proposta como Pedido
+                    </h3>
+                    <p className="text-[11px] text-emerald-100">
+                      Proposta {numFormatado} · {proposta.cliente_nome}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => !confirmandoPedido && setConfirmModalData(null)}
+                  className="rounded-lg p-1 text-white/80 hover:bg-white/15 hover:text-white transition cursor-pointer"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-4">
+                {/* Resumo da Proposta */}
+                <div className="grid grid-cols-2 gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs">
+                  <div>
+                    <span className="text-[10px] font-bold uppercase text-slate-400 block">
+                      Data da Proposta (Emissão)
+                    </span>
+                    <span className="font-bold text-slate-700 mt-0.5 block">
+                      {formatarData(proposta.dataEmissao)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] font-bold uppercase text-slate-400 block">
+                      {orcamento ? `Opção: ${orcamento.nome}` : 'Valor Confirmado'}
+                    </span>
+                    <span className="font-black text-emerald-700 mt-0.5 block">
+                      {formatarMoeda(valorExibicao)}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Input Editável Data de Aprovação */}
+                <div>
+                  <label className="text-[11px] font-bold uppercase text-slate-500 flex items-center gap-1.5 mb-1.5">
+                    <Calendar size={14} className="text-emerald-600" />
+                    Data de Aprovação / Fechamento do Pedido *
+                  </label>
+                  <input
+                    type="date"
+                    value={confirmDataAprovacao}
+                    onChange={(e) => setConfirmDataAprovacao(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-bold text-slate-800 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-100 transition"
+                  />
+                  <p className="text-[11px] text-slate-500 mt-1.5">
+                    Altere se o fechamento ocorreu em outra data. A data original da proposta ({formatarData(proposta.dataEmissao)}) será preservada para histórico.
+                  </p>
+                </div>
+
+                {/* Competência da Meta e Tempo de Ciclo */}
+                <div className="rounded-xl border border-emerald-100 bg-emerald-50/70 p-3.5 space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-emerald-900">Competência nas Metas e Relatórios:</span>
+                    <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-black bg-emerald-600 text-white">
+                      {competenciaLabel}
+                    </span>
+                  </div>
+                  {diasCiclo !== null && (
+                    <div className="flex items-center justify-between gap-2 pt-1 border-t border-emerald-100/80">
+                      <span className="font-semibold text-emerald-800">
+                        Tempo entre Proposta e Pedido:
+                      </span>
+                      {diasCiclo >= 0 ? (
+                        <span className="font-black text-emerald-700">
+                          {diasCiclo} {diasCiclo === 1 ? 'dia' : 'dias'}
+                        </span>
+                      ) : (
+                        <span className="font-bold text-amber-700">
+                          {Math.abs(diasCiclo)} dia(s) antes da emissão
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {outrosNumeros.length > 0 && (
+                  <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
+                    As demais propostas comparadas (<strong>{outrosNumeros.join(', ')}</strong>) serão automaticamente canceladas e arquivadas na guia "Canceladas".
+                  </div>
+                )}
+
+                {/* Rodapé / Ações */}
+                <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmModalData(null)}
+                    disabled={confirmandoPedido}
+                    className="rounded-xl border border-slate-200 px-4 py-2.5 text-xs font-bold text-slate-600 hover:bg-slate-50 transition cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleExecutarConfirmacaoProposta()}
+                    disabled={confirmandoPedido || !confirmDataAprovacao}
+                    className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-emerald-700 transition cursor-pointer shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    <CheckCircle size={16} />
+                    {confirmandoPedido ? 'Confirmando...' : 'Confirmar Pedido'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )
+      })()}
     </div>
   )
 }

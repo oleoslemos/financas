@@ -73,7 +73,8 @@ export type PedidoVenda = {
   tabela_preco_id?: string
   tabela_preco_nome?: string
   // Datas
-  dataEmissao: string                   // Data do pedido (editável, retroativa)
+  dataEmissao: string                   // Data original da proposta/emissão (YYYY-MM-DD)
+  dataAprovacao?: string | null         // Data efetiva de aprovação/fechamento em pedido (YYYY-MM-DD)
   dataPrevistaEntrega?: string | null   // Previsão de entrega (editável)
   dataVencimento?: string | null        // Vencimento da conta a receber (único lançamento)
   dataEntrega?: string | null           // Data efetiva da entrega
@@ -160,6 +161,36 @@ export function aplicarOrcamentoNoPedido(pedido: PedidoVenda, orc: OrcamentoProp
     itens: Array.isArray(orc.itens) ? orc.itens : [],
     orcamento_aprovado_id: orc.id,
   }
+}
+
+/**
+ * Retorna a data de competência do registro:
+ * - Para pedidos confirmados (aprovado, faturado, entregue): prioriza `dataAprovacao` (mês da aprovação/meta), caindo para `dataEmissao` em legados.
+ * - Para propostas ou canceladas: utiliza `dataEmissao`.
+ */
+export function getDataReferenciaPedido(
+  p: Pick<PedidoVenda, 'status' | 'dataEmissao' | 'dataAprovacao'>
+): string {
+  const st = (p.status || '').toLowerCase()
+  if (st === 'aprovado' || st === 'faturado' || st === 'entregue') {
+    return p.dataAprovacao || p.dataEmissao || ''
+  }
+  return p.dataEmissao || ''
+}
+
+/** Calcula a quantidade de dias corridos entre a data da proposta e a data da aprovação do pedido. */
+export function calcDiasEntrePropostaEAprovacao(
+  dataProposta?: string | null,
+  dataAprovacao?: string | null
+): number | null {
+  if (!dataProposta || !dataAprovacao) return null
+  const [yp, mp, dp] = dataProposta.slice(0, 10).split('-').map(Number)
+  const [ya, ma, da] = dataAprovacao.slice(0, 10).split('-').map(Number)
+  if (!yp || !mp || !dp || !ya || !ma || !da) return null
+  const tProp = new Date(yp, mp - 1, dp).getTime()
+  const tAprov = new Date(ya, ma - 1, da).getTime()
+  const diff = Math.round((tAprov - tProp) / 86400000)
+  return diff >= 0 ? diff : null
 }
 
 const STORAGE_KEY = 'bemaviv_pedidos_venda'
@@ -311,6 +342,7 @@ export function cleanPedidoForSupabase(p: PedidoVenda): Record<string, any> {
     tabela_preco_id: p.tabela_preco_id || null,
     tabela_preco_nome: p.tabela_preco_nome || null,
     dataEmissao: p.dataEmissao || null,
+    dataAprovacao: p.dataAprovacao || null,
     dataPrevistaEntrega: p.dataPrevistaEntrega || null,
     dataVencimento: p.dataVencimento || null,
     dataEntrega: p.dataEntrega || null,
@@ -382,15 +414,32 @@ export function cleanPedidoBaseForSupabase(p: PedidoVenda): Record<string, any> 
 async function upsertPedidosWithFallback(pedidos: PedidoVenda[]): Promise<{ error?: any }> {
   if (!supabase || pedidos.length === 0) return {}
 
-  // 1. Tentar persistência com todos os campos (incluindo comissões)
-  try {
-    const cleanFull = pedidos.map(cleanPedidoForSupabase)
-    const { error: fullErr } = await supabase.from(SUPABASE_TABLE).upsert(cleanFull)
-    if (!fullErr) return {}
-
-    console.warn('Falha com colunas completas no Supabase (coluna ausente no Postgres):', fullErr.message)
-  } catch (errFull: any) {
-    console.warn('Exceção com colunas completas no Supabase:', errFull?.message || errFull)
+  // 1. Tentar persistência removendo dinamicamente eventuais colunas ausentes antes do fallback base
+  let workingRows = pedidos.map(cleanPedidoForSupabase)
+  const stripped = new Set<string>()
+  for (let attempt = 0; attempt < 8; attempt++) {
+    try {
+      const { error: fullErr } = await supabase.from(SUPABASE_TABLE).upsert(workingRows)
+      if (!fullErr) return {}
+      const msg = fullErr.message || ''
+      const colMatch =
+        msg.match(/Could not find the '([a-zA-Z0-9_]+)' column/) ||
+        msg.match(/column "([a-zA-Z0-9_]+)" of relation/)
+      if (colMatch && !stripped.has(colMatch[1])) {
+        stripped.add(colMatch[1])
+        workingRows = workingRows.map((row) => {
+          const copy = { ...row }
+          delete copy[colMatch[1]]
+          return copy
+        })
+        continue
+      }
+      console.warn('Falha com colunas completas no Supabase (coluna ausente no Postgres):', msg)
+      break
+    } catch (errFull: any) {
+      console.warn('Exceção com colunas completas no Supabase:', errFull?.message || errFull)
+      break
+    }
   }
 
   // 2. Fallback resiliente: persistir com colunas base para garantir sincronização entre smartphone e notebook
@@ -411,15 +460,29 @@ async function upsertPedidosWithFallback(pedidos: PedidoVenda[]): Promise<{ erro
 async function insertPedidoWithFallback(pedido: PedidoVenda): Promise<{ error?: any }> {
   if (!supabase) return {}
 
-  // 1. Tentar inserir com todos os campos
-  try {
-    const cleanFull = cleanPedidoForSupabase(pedido)
-    const { error: fullErr } = await supabase.from(SUPABASE_TABLE).insert([cleanFull])
-    if (!fullErr) return {}
-
-    console.warn('Falha ao inserir com colunas completas no Supabase:', fullErr.message)
-  } catch (errFull: any) {
-    console.warn('Exceção ao inserir com colunas completas no Supabase:', errFull?.message || errFull)
+  let workingRow = cleanPedidoForSupabase(pedido)
+  const stripped = new Set<string>()
+  for (let attempt = 0; attempt < 8; attempt++) {
+    try {
+      const { error: fullErr } = await supabase.from(SUPABASE_TABLE).insert([workingRow])
+      if (!fullErr) return {}
+      const msg = fullErr.message || ''
+      const colMatch =
+        msg.match(/Could not find the '([a-zA-Z0-9_]+)' column/) ||
+        msg.match(/column "([a-zA-Z0-9_]+)" of relation/)
+      if (colMatch && !stripped.has(colMatch[1])) {
+        stripped.add(colMatch[1])
+        const copy = { ...workingRow }
+        delete copy[colMatch[1]]
+        workingRow = copy
+        continue
+      }
+      console.warn('Falha ao inserir com colunas completas no Supabase:', msg)
+      break
+    } catch (errFull: any) {
+      console.warn('Exceção ao inserir com colunas completas no Supabase:', errFull?.message || errFull)
+      break
+    }
   }
 
   // 2. Fallback resiliente: inserir com colunas base
@@ -488,6 +551,7 @@ export async function listPedidosVenda(): Promise<PedidoVenda[]> {
             orcamentos: (rem.orcamentos && rem.orcamentos.length > 0 ? rem.orcamentos : loc.orcamentos),
             orcamento_aprovado_id: rem.orcamento_aprovado_id ?? loc.orcamento_aprovado_id,
             origem_cancelamento: rem.origem_cancelamento ?? loc.origem_cancelamento,
+            dataAprovacao: rem.dataAprovacao ?? loc.dataAprovacao,
           }
         })
 
@@ -537,6 +601,7 @@ export async function syncPedidosVendaComSupabase(): Promise<{ ok: boolean; coun
         orcamentos: (rem.orcamentos && rem.orcamentos.length > 0 ? rem.orcamentos : loc.orcamentos),
         orcamento_aprovado_id: rem.orcamento_aprovado_id ?? loc.orcamento_aprovado_id,
         origem_cancelamento: rem.origem_cancelamento ?? loc.origem_cancelamento,
+        dataAprovacao: rem.dataAprovacao ?? loc.dataAprovacao,
       }
     })
 
@@ -648,7 +713,8 @@ function _descricaoVenda(pedido: PedidoVenda): string {
 
 export async function aprovarPedidoVenda(
   pedidoId: string,
-  orcamentoId?: string
+  orcamentoId?: string,
+  dataAprovacao?: string
 ): Promise<{ ok: true } | { ok: false; erro: string }> {
   const current = await listPedidosVenda()
   const pedidoOriginal = current.find((p) => p.id === pedidoId)
@@ -685,6 +751,7 @@ export async function aprovarPedidoVenda(
 
   pedido.status = 'aprovado'
   pedido.origem_cancelamento = null
+  pedido.dataAprovacao = (dataAprovacao && dataAprovacao.trim()) ? dataAprovacao.trim() : dataHoje()
   await updatePedidoVenda(pedido)
   return { ok: true }
 }
@@ -699,11 +766,11 @@ export async function faturarPedidoVenda(pedidoId: string): Promise<{ ok: true }
   const pedido = current.find((p) => p.id === pedidoId)
   if (!pedido) return { ok: false, erro: 'Pedido não encontrado.' }
 
-  // Vencimento padrão: dataVencimento, dataPrevistaEntrega ou +30 dias da emissão
+  // Vencimento padrão: dataVencimento, dataPrevistaEntrega ou +30 dias da aprovação/emissão
   const vencimentoInicial =
     pedido.dataVencimento ||
     pedido.dataPrevistaEntrega ||
-    adicionarDias(pedido.dataEmissao || dataHoje(), 30)
+    adicionarDias(pedido.dataAprovacao || pedido.dataEmissao || dataHoje(), 30)
 
   const numParcelas = Math.max(1, Number(pedido.numeroParcelas) || 1)
   const valorTotal = Number(pedido.total) || 0
@@ -835,6 +902,7 @@ export async function voltarPedidoVendaStatus(
   if (novoStatus === 'proposta') {
     pedido.origem_cancelamento = null
     pedido.orcamento_aprovado_id = null
+    pedido.dataAprovacao = null
   }
   await updatePedidoVenda(pedido)
   return { ok: true }

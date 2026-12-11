@@ -1,7 +1,12 @@
 import { useState, useEffect, useMemo, useCallback } from 'react'
 import { BarChart2, TrendingUp, TrendingDown, DollarSign, Package, Download } from 'lucide-react'
 import * as XLSX from 'xlsx'
-import { listPedidosVenda, PedidoVenda } from '../services/v2PedidoVendasService'
+import {
+  listPedidosVenda,
+  getDataReferenciaPedido,
+  calcDiasEntrePropostaEAprovacao,
+  PedidoVenda,
+} from '../services/v2PedidoVendasService'
 import { listPedidosCompra, PedidoCompra } from '../services/v2PedidoCompraService'
 import { listMovimentacoesEstoque, MovimentacaoEstoqueV2 } from '../services/v2EstoqueService'
 import { listContasPagar, ContaPagar } from '../services/v2ContasPagarService'
@@ -185,7 +190,7 @@ function calcularUltimos6Meses(
       .filter(
         (v) =>
           (v.status === 'faturado' || v.status === 'entregue') &&
-          (v.dataEmissao || '').startsWith(prefix)
+          getDataReferenciaPedido(v).startsWith(prefix)
       )
       .reduce((acc, v) => acc + v.total, 0)
 
@@ -411,7 +416,7 @@ export function V2RelatoriosPage() {
 
   const totalVendido = useMemo(() => {
     return pedidosVenda
-      .filter((v) => v.status !== 'cancelado' && isInPeriod(v.dataEmissao, dataInicio))
+      .filter((v) => v.status !== 'cancelado' && isInPeriod(getDataReferenciaPedido(v), dataInicio))
       .reduce((acc, v) => acc + v.total, 0)
   }, [pedidosVenda, dataInicio])
 
@@ -463,7 +468,7 @@ export function V2RelatoriosPage() {
   const vendasFiltradas = useMemo(() => {
     const prefix = `${filtroVendaAno}-${filtroVendaMes}`
     return pedidosVenda.filter((v) => {
-      const matchMes = (v.dataEmissao || '').startsWith(prefix)
+      const matchMes = getDataReferenciaPedido(v).startsWith(prefix)
       const matchStatus = filtroVendaStatus === 'todos' || v.status === filtroVendaStatus
       return matchMes && matchStatus
     })
@@ -506,7 +511,7 @@ export function V2RelatoriosPage() {
     set.add(anoAtual)
     set.add(anoAtual - 1)
     pedidosVenda.forEach((v) => {
-      const a = Number((v.dataEmissao || '').slice(0, 4))
+      const a = Number(getDataReferenciaPedido(v).slice(0, 4))
       if (a > 2020) set.add(a)
     })
     pedidosCompra.forEach((c) => {
@@ -521,39 +526,51 @@ export function V2RelatoriosPage() {
   // ─── Exportações ─────────────────────────────────────────────────────────
 
   const exportarVendasExcel = useCallback(() => {
-    const linhas = vendasFiltradas.map((v) => ({
-      'Nº Pedido': v.numero,
-      'Data Emissão': v.dataEmissao,
-      'Data Vencimento': v.dataVencimento || '',
-      'Cliente': v.cliente_nome,
-      'Cidade': v.cliente_cidade || '',
-      'Forma Pagamento': v.formaPagamento,
-      'Qtd Itens': v.itens.length,
-      'Frete (R$)': v.frete || 0,
-      'Subtotal (R$)': v.subtotal,
-      'Total (R$)': v.total,
-      'Status': v.status,
-      'Canal': v.canal,
-    }))
+    const linhas = vendasFiltradas.map((v) => {
+      const dataAprov = v.dataAprovacao || ''
+      const dias = calcDiasEntrePropostaEAprovacao(v.dataEmissao, dataAprov || v.dataEmissao)
+      return {
+        'Nº Pedido': v.numero,
+        'Data Proposta (Emissão)': v.dataEmissao,
+        'Data Aprovação': dataAprov,
+        'Dias Fechamento': dataAprov && dias !== null ? dias : '',
+        'Data Vencimento': v.dataVencimento || '',
+        'Cliente': v.cliente_nome,
+        'Cidade': v.cliente_cidade || '',
+        'Forma Pagamento': v.formaPagamento,
+        'Qtd Itens': v.itens.length,
+        'Frete (R$)': v.frete || 0,
+        'Subtotal (R$)': v.subtotal,
+        'Total (R$)': v.total,
+        'Status': v.status,
+        'Canal': v.canal,
+      }
+    })
     const mes = `${filtroVendaAno}-${filtroVendaMes}`
     exportarParaExcel(linhas, 'Vendas', `relatorio_vendas_${mes}.xlsx`)
   }, [vendasFiltradas, filtroVendaAno, filtroVendaMes])
 
   const exportarVendasCSV = useCallback(() => {
-    const linhas = vendasFiltradas.map((v) => ({
-      'Nº Pedido': v.numero,
-      'Data Emissão': v.dataEmissao,
-      'Data Vencimento': v.dataVencimento || '',
-      'Cliente': v.cliente_nome,
-      'Cidade': v.cliente_cidade || '',
-      'Forma Pagamento': v.formaPagamento,
-      'Qtd Itens': v.itens.length,
-      'Frete (R$)': v.frete || 0,
-      'Subtotal (R$)': v.subtotal,
-      'Total (R$)': v.total,
-      'Status': v.status,
-      'Canal': v.canal,
-    }))
+    const linhas = vendasFiltradas.map((v) => {
+      const dataAprov = v.dataAprovacao || ''
+      const dias = calcDiasEntrePropostaEAprovacao(v.dataEmissao, dataAprov || v.dataEmissao)
+      return {
+        'Nº Pedido': v.numero,
+        'Data Proposta (Emissão)': v.dataEmissao,
+        'Data Aprovação': dataAprov,
+        'Dias Fechamento': dataAprov && dias !== null ? dias : '',
+        'Data Vencimento': v.dataVencimento || '',
+        'Cliente': v.cliente_nome,
+        'Cidade': v.cliente_cidade || '',
+        'Forma Pagamento': v.formaPagamento,
+        'Qtd Itens': v.itens.length,
+        'Frete (R$)': v.frete || 0,
+        'Subtotal (R$)': v.subtotal,
+        'Total (R$)': v.total,
+        'Status': v.status,
+        'Canal': v.canal,
+      }
+    })
     const mes = `${filtroVendaAno}-${filtroVendaMes}`
     exportarParaCSV(linhas, `relatorio_vendas_${mes}.csv`)
   }, [vendasFiltradas, filtroVendaAno, filtroVendaMes])
@@ -1097,7 +1114,18 @@ export function V2RelatoriosPage() {
                             <td style={{ ...s.td, fontWeight: 600, color: '#0D5BA3', whiteSpace: 'nowrap' }}>
                               {v.numero}
                             </td>
-                            <td style={{ ...s.td, whiteSpace: 'nowrap' }}>{formatarData(v.dataEmissao)}</td>
+                            <td style={{ ...s.td, whiteSpace: 'nowrap' }}>
+                              <div>{formatarData(getDataReferenciaPedido(v))}</div>
+                              {v.dataAprovacao && v.dataEmissao && (v.status === 'aprovado' || v.status === 'faturado' || v.status === 'entregue') && (
+                                <div style={{ fontSize: 10, color: '#94A3B8' }}>
+                                  Prop: {formatarData(v.dataEmissao)}
+                                  {(() => {
+                                    const d = calcDiasEntrePropostaEAprovacao(v.dataEmissao, v.dataAprovacao)
+                                    return d !== null ? ` · ${d}d` : ''
+                                  })()}
+                                </div>
+                              )}
+                            </td>
                             <td style={s.td}>
                               <div style={{ fontWeight: 500 }}>{v.cliente_nome}</div>
                               {v.cliente_cidade && (

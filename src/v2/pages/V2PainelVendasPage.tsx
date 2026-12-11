@@ -29,7 +29,7 @@ import {
   CartesianGrid,
 } from 'recharts'
 import { useSupabase } from '../../hooks/useSupabase'
-import { listPedidosVenda, type PedidoVenda, type PedidoVendaItem } from '../services/v2PedidoVendasService'
+import { listPedidosVenda, getDataReferenciaPedido, type PedidoVenda, type PedidoVendaItem } from '../services/v2PedidoVendasService'
 import {
   listRepresentantes,
   listRepresentativeGoals,
@@ -350,9 +350,10 @@ export function V2PainelVendasPage() {
         }
       }
 
-      if (!p.dataEmissao) return false
-      const ano = Number(p.dataEmissao.slice(0, 4))
-      const mes = Number(p.dataEmissao.slice(5, 7))
+      const refData = getDataReferenciaPedido(p)
+      if (!refData) return false
+      const ano = Number(refData.slice(0, 4))
+      const mes = Number(refData.slice(5, 7))
 
       if (periodoModo === 'mes') {
         return ano === selectedYear && mes === selectedMonth
@@ -432,7 +433,7 @@ export function V2PainelVendasPage() {
           if (repSelecionadoNome) {
             if ((p.vendedor_nome || '').trim().toUpperCase() !== repSelecionadoNome.trim().toUpperCase()) return false
           }
-          return (p.dataEmissao || '').startsWith(mesPrefix)
+          return getDataReferenciaPedido(p).startsWith(mesPrefix)
         })
         .reduce((sum, p) => sum + evaluateOrderForMarca(p, selectedMarca).revenue, 0)
 
