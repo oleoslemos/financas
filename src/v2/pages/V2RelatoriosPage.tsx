@@ -220,7 +220,7 @@ function BadgeStatus({ status }: { status: string }) {
   const map: Record<string, { bg: string; color: string; label: string }> = {
     proposta:         { bg: '#EFF6FF', color: '#2563EB', label: 'Proposta' },
     aprovado:         { bg: '#F0FDF4', color: '#16A34A', label: 'Aprovado' },
-    faturado:         { bg: '#FFF7ED', color: '#EA580C', label: 'Faturado' },
+    faturado:         { bg: '#FFF7ED', color: '#EA580C', label: 'Recebido' },
     entregue:         { bg: '#F0FDF4', color: '#15803D', label: 'Entregue' },
     cancelado:        { bg: '#FEF2F2', color: '#DC2626', label: 'Cancelado' },
     rascunho:         { bg: '#F8FAFC', color: '#64748B', label: 'Rascunho' },
@@ -1053,7 +1053,7 @@ export function V2RelatoriosPage() {
                   <option value="todos">Todos</option>
                   <option value="proposta">Proposta</option>
                   <option value="aprovado">Aprovado</option>
-                  <option value="faturado">Faturado</option>
+                  <option value="faturado">Recebido</option>
                   <option value="entregue">Entregue</option>
                   <option value="cancelado">Cancelado</option>
                 </select>

@@ -94,7 +94,7 @@ const ABAS_PROPOSTAS: { value: 'proposta' | 'cancelado'; label: string }[] = [
 const ABAS_PEDIDOS: { value: 'todos' | StatusVenda; label: string }[] = [
   { value: 'todos', label: 'TODOS' },
   { value: 'aprovado', label: 'APROVADOS' },
-  { value: 'faturado', label: 'FATURADOS' },
+  { value: 'faturado', label: 'RECEBIDOS' },
   { value: 'entregue', label: 'ENTREGUES' },
   { value: 'cancelado', label: 'CANCELADOS' },
 ]
@@ -1113,14 +1113,14 @@ export function V2PedidoVendasPage({ modo = 'propostas' }: V2PedidoVendasPagePro
       'Deseja gerar parcelas no Financeiro?\n\nOK → Gerar parcelamento\nCancelar → Parcela única (padrão)'
     )
 
-    if (!confirm('Confirma o faturamento desta venda?')) return
+    if (!confirm('Confirma o recebimento desta venda?')) return
 
     const res = await faturarPedidoVenda(id)
     if (res.ok) {
       if (gerarParcelado && formParcelasSemDesconto > 1) {
         // TODO: chamar serviço de geração de parcelas quando implementado
         // await gerarParcelasFinanceiro(id, formParcelasSemDesconto)
-        alert(`Faturado! ${formParcelasSemDesconto} parcelas serão geradas no Financeiro.`)
+        alert(`Recebido! ${formParcelasSemDesconto} parcelas serão geradas no Financeiro.`)
       }
       await loadData()
       if (visualizandoPedido && visualizandoPedido.id === id) {
@@ -1763,7 +1763,7 @@ export function V2PedidoVendasPage({ modo = 'propostas' }: V2PedidoVendasPagePro
         return (
           <span className="inline-flex items-center gap-1.5 rounded-full bg-purple-50 px-2.5 py-1 text-xs font-bold text-purple-700 border border-purple-200">
             <span className="h-1.5 w-1.5 rounded-full bg-purple-500" />
-            Faturado
+            Recebido
           </span>
         )
       case 'entregue':
@@ -2970,7 +2970,7 @@ export function V2PedidoVendasPage({ modo = 'propostas' }: V2PedidoVendasPagePro
           <div className="relative overflow-hidden rounded-xl sm:rounded-2xl border border-slate-100 bg-white p-3 sm:p-5 shadow-xs">
             <div className="flex items-center justify-between gap-1">
               <span className="text-[10px] sm:text-xs font-semibold uppercase tracking-wider text-slate-400 truncate">
-                Faturados
+                Recebidos
               </span>
               <div className="inline-flex h-6 w-6 sm:h-8 sm:w-8 shrink-0 items-center justify-center rounded-md sm:rounded-lg bg-purple-50 text-purple-600">
                 <DollarSign className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
@@ -2981,7 +2981,7 @@ export function V2PedidoVendasPage({ modo = 'propostas' }: V2PedidoVendasPagePro
                 {formatarMoeda(kpis.faturadoValor)}
               </h3>
               <p className="mt-0.5 sm:mt-1 text-[10px] sm:text-xs text-slate-500 font-medium truncate">
-                {kpis.faturadoCount} {kpis.faturadoCount === 1 ? 'pedido' : 'pedidos'} a receber
+                {kpis.faturadoCount} {kpis.faturadoCount === 1 ? 'pedido recebido' : 'pedidos recebidos'}
               </p>
             </div>
             <div className="absolute bottom-0 left-0 right-0 h-1 bg-purple-500" />
@@ -3774,7 +3774,7 @@ Opções de Pagamento:
                     </button>
                   )}
 
-                  {/* Faturar */}
+                  {/* Recebido */}
                   {visualizandoPedido.status === 'aprovado' && (
                     <button
                       type="button"
@@ -3782,7 +3782,7 @@ Opções de Pagamento:
                       className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-purple-600 px-3.5 py-2 text-xs font-bold uppercase tracking-wider text-white hover:bg-purple-700 transition cursor-pointer shadow-xs"
                     >
                       <DollarSign size={15} />
-                      Faturar
+                      Recebido
                     </button>
                   )}
 
