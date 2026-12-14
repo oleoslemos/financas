@@ -8,7 +8,6 @@ import {
   verificarSePedidoTemPagamento,
   StatusConta,
   ContaPagar,
-  ContaPagarParcela,
 } from './v2ContasPagarService'
 import {
   reservarEstoqueVenda,
@@ -764,52 +763,13 @@ export async function aprovarPedidoVenda(
 }
 
 /**
- * Faturar pedido de venda:
- * - Gera **uma única** conta a receber com dataVencimento do pedido
- * - Altera status para 'faturado'
+ * Marcar pedido de venda como Recebido (status interno 'faturado'):
+ * - Apenas altera o status para 'faturado' sem gerar lançamentos financeiros.
  */
 export async function faturarPedidoVenda(pedidoId: string): Promise<{ ok: true } | { ok: false; erro: string }> {
   const current = await listPedidosVenda()
   const pedido = current.find((p) => p.id === pedidoId)
   if (!pedido) return { ok: false, erro: 'Pedido não encontrado.' }
-
-  // Vencimento padrão: dataVencimento, dataPrevistaEntrega ou +30 dias da aprovação/emissão
-  const vencimentoInicial =
-    pedido.dataVencimento ||
-    pedido.dataPrevistaEntrega ||
-    adicionarDias(pedido.dataAprovacao || pedido.dataEmissao || dataHoje(), 30)
-
-  const numParcelas = Math.max(1, Number(pedido.numeroParcelas) || 1)
-  const valorTotal = Number(pedido.total) || 0
-  const valorParcelaBase = Number((valorTotal / numParcelas).toFixed(2))
-
-  const parcelas: ContaPagarParcela[] = []
-  for (let i = 1; i <= numParcelas; i++) {
-    const venc = i === 1 ? vencimentoInicial : adicionarDias(vencimentoInicial, (i - 1) * 30)
-    // Ajuste de centavos na última parcela para fechar exatamente o valor total
-    const valor = i === numParcelas ? Number((valorTotal - valorParcelaBase * (numParcelas - 1)).toFixed(2)) : valorParcelaBase
-    parcelas.push({
-      numero: i,
-      vencimento: venc,
-      valor,
-      status: 'aberta' as StatusConta,
-    })
-  }
-
-  await saveContaPagar({
-    tipo: 'receber',
-    pedido_id: pedido.id,
-    descricao: _descricaoVenda(pedido),
-    fornecedor: pedido.cliente_nome,
-    origem: 'venda',
-    categoria: 'Receita de Vendas',
-    total: valorTotal,
-    totalPago: 0,
-    status: 'aberta' as StatusConta,
-    vencimento: vencimentoInicial,
-    forma_pagamento: pedido.formaPagamento || 'Boleto',
-    parcelas,
-  })
 
   pedido.status = 'faturado'
   await updatePedidoVenda(pedido)

@@ -1109,19 +1109,10 @@ export function V2PedidoVendasPage({ modo = 'propostas' }: V2PedidoVendasPagePro
   }
 
   const handleFaturar = async (id: string) => {
-    const gerarParcelado = confirm(
-      'Deseja gerar parcelas no Financeiro?\n\nOK → Gerar parcelamento\nCancelar → Parcela única (padrão)'
-    )
-
-    if (!confirm('Confirma o recebimento desta venda?')) return
+    if (!confirm('Confirma a alteração do status deste pedido para Recebido?')) return
 
     const res = await faturarPedidoVenda(id)
     if (res.ok) {
-      if (gerarParcelado && formParcelasSemDesconto > 1) {
-        // TODO: chamar serviço de geração de parcelas quando implementado
-        // await gerarParcelasFinanceiro(id, formParcelasSemDesconto)
-        alert(`Recebido! ${formParcelasSemDesconto} parcelas serão geradas no Financeiro.`)
-      }
       await loadData()
       if (visualizandoPedido && visualizandoPedido.id === id) {
         setVisualizandoPedido((prev) => (prev ? { ...prev, status: 'faturado' } : null))
