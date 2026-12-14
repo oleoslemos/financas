@@ -1005,9 +1005,13 @@ export function V2PedidoVendasPage({ modo = 'propostas' }: V2PedidoVendasPagePro
     setFormContaEntradaTag(pedido.contaEntradaTag || '')
 
     const orcs = getOrcamentosDaProposta(pedido)
+    const idxAprovado = pedido.orcamento_aprovado_id
+      ? orcs.findIndex((o) => o.id === pedido.orcamento_aprovado_id)
+      : 0
+    const initialOrcIdx = idxAprovado >= 0 ? idxAprovado : 0
     setFormOrcamentos(orcs)
-    setActiveOrcIdx(0)
-    loadOrcamentoIntoForm(orcs[0])
+    setActiveOrcIdx(initialOrcIdx)
+    loadOrcamentoIntoForm(orcs[initialOrcIdx])
 
     setVisualizandoPedido(null)
     setViewMode('formulario')
@@ -1285,12 +1289,15 @@ export function V2PedidoVendasPage({ modo = 'propostas' }: V2PedidoVendasPagePro
   const handleCancelar = async (id: string) => {
     const msg = isModoPropostas
       ? 'Deseja cancelar esta proposta?'
-      : 'Deseja cancelar este pedido de venda?'
+      : 'Deseja cancelar este pedido de venda?\n\nEle será estornado (estoque e financeiro em aberto) e voltará para o menu Propostas com todos os orçamentos preservados.'
     if (!confirm(msg)) return
     const res = await cancelarPedidoVenda(id)
     if (res.ok) {
       await loadData()
       setVisualizandoPedido(null)
+      if (res.retornouParaProposta) {
+        alert('Pedido cancelado! A proposta voltou para o menu Propostas com todos os orçamentos mantidos.')
+      }
     } else {
       alert(res.erro)
     }
@@ -1637,7 +1644,10 @@ export function V2PedidoVendasPage({ modo = 'propostas' }: V2PedidoVendasPagePro
       }
     }
 
-    const orcPrincipal = orcsAtualizados[0]
+    const orcPrincipal =
+      (isEditingConfirmedOrder && pedidoEdicao?.orcamento_aprovado_id
+        ? orcsAtualizados.find((o) => o.id === pedidoEdicao.orcamento_aprovado_id)
+        : undefined) || orcsAtualizados[0]
     const numeroGerado = formNumeroManual.trim()
       ? (formNumeroManual.trim().startsWith('#') ? formNumeroManual.trim() : `#${formNumeroManual.trim()}`)
       : (pedidoEdicao ? pedidoEdicao.numero : gerarNumeroVenda(pedidos, formDataEmissao || dataHoje))
@@ -1653,6 +1663,7 @@ export function V2PedidoVendasPage({ modo = 'propostas' }: V2PedidoVendasPagePro
       cliente_cidade: formClienteCidade.trim() || undefined,
       tabela_preco_nome: orcPrincipal.tabela_preco_nome || formTabelaPrecoNome,
       dataEmissao: formDataEmissao,
+      dataAprovacao: isEditingConfirmedOrder ? (pedidoEdicao?.dataAprovacao ?? null) : null,
       dataPrevistaEntrega: formDataEntrega || null,
       dataVencimento: formDataVencimento || null,
       formaPagamento: orcPrincipal.formaPagamento || formFormaPagamento,

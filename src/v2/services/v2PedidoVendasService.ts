@@ -164,6 +164,47 @@ export function aplicarOrcamentoNoPedido(pedido: PedidoVenda, orc: OrcamentoProp
 }
 
 /**
+ * Reverte um pedido (ou registro cancelado) de volta para Proposta
+ * preservando todos os orçamentos originais que estavam cadastrados.
+ */
+function reverterParaPropostaComOrcamentos(pedido: PedidoVenda): PedidoVenda {
+  const orcamentosPreservados = getOrcamentosDaProposta(pedido)
+  const orcPrincipal = orcamentosPreservados[0]
+  const base = orcPrincipal ? aplicarOrcamentoNoPedido(pedido, orcPrincipal) : { ...pedido }
+  return {
+    ...base,
+    orcamentos: orcamentosPreservados,
+    status: 'proposta',
+    origem_cancelamento: null,
+    orcamento_aprovado_id: null,
+    dataAprovacao: null,
+  }
+}
+
+function mergePedidoRemotoComLocal(rem: PedidoVenda, loc: PedidoVenda): PedidoVenda {
+  return {
+    ...loc,
+    ...rem,
+    vendedor_nome: rem.vendedor_nome ?? loc.vendedor_nome,
+    comissao_percentual: rem.comissao_percentual ?? loc.comissao_percentual,
+    comissao_valor: rem.comissao_valor ?? loc.comissao_valor,
+    comissao_valor_total: rem.comissao_valor_total ?? loc.comissao_valor_total,
+    comissao_valor_gerado: rem.comissao_valor_gerado ?? loc.comissao_valor_gerado,
+    comissao_gerada: rem.comissao_gerada ?? loc.comissao_gerada,
+    comissao_data_geracao: rem.comissao_data_geracao ?? loc.comissao_data_geracao,
+    pagamento_fabrica: rem.pagamento_fabrica ?? loc.pagamento_fabrica,
+    resultado_liquido: rem.resultado_liquido ?? loc.resultado_liquido,
+    orcamentos: rem.orcamentos && rem.orcamentos.length > 0 ? rem.orcamentos : loc.orcamentos,
+    orcamento_aprovado_id:
+      rem.orcamento_aprovado_id !== undefined ? rem.orcamento_aprovado_id : loc.orcamento_aprovado_id,
+    origem_cancelamento:
+      rem.origem_cancelamento !== undefined ? rem.origem_cancelamento : loc.origem_cancelamento,
+    dataAprovacao:
+      rem.dataAprovacao !== undefined ? rem.dataAprovacao : loc.dataAprovacao,
+  }
+}
+
+/**
  * Retorna a data de competência do registro:
  * - Para pedidos confirmados (aprovado, faturado, entregue): prioriza `dataAprovacao` (mês da aprovação/meta), caindo para `dataEmissao` em legados.
  * - Para propostas ou canceladas: utiliza `dataEmissao`.
@@ -535,24 +576,7 @@ export async function listPedidosVenda(): Promise<PedidoVenda[]> {
         const localMap = new Map(localList.map((l) => [l.id, l]))
         const mergedRemote = remoteList.map((rem) => {
           const loc = localMap.get(rem.id)
-          if (!loc) return rem
-          return {
-            ...loc,
-            ...rem,
-            vendedor_nome: rem.vendedor_nome ?? loc.vendedor_nome,
-            comissao_percentual: rem.comissao_percentual ?? loc.comissao_percentual,
-            comissao_valor: rem.comissao_valor ?? loc.comissao_valor,
-            comissao_valor_total: rem.comissao_valor_total ?? loc.comissao_valor_total,
-            comissao_valor_gerado: rem.comissao_valor_gerado ?? loc.comissao_valor_gerado,
-            comissao_gerada: rem.comissao_gerada ?? loc.comissao_gerada,
-            comissao_data_geracao: rem.comissao_data_geracao ?? loc.comissao_data_geracao,
-            pagamento_fabrica: rem.pagamento_fabrica ?? loc.pagamento_fabrica,
-            resultado_liquido: rem.resultado_liquido ?? loc.resultado_liquido,
-            orcamentos: (rem.orcamentos && rem.orcamentos.length > 0 ? rem.orcamentos : loc.orcamentos),
-            orcamento_aprovado_id: rem.orcamento_aprovado_id ?? loc.orcamento_aprovado_id,
-            origem_cancelamento: rem.origem_cancelamento ?? loc.origem_cancelamento,
-            dataAprovacao: rem.dataAprovacao ?? loc.dataAprovacao,
-          }
+          return loc ? mergePedidoRemotoComLocal(rem, loc) : rem
         })
 
         list = [...pendingLocal, ...mergedRemote]
@@ -585,24 +609,7 @@ export async function syncPedidosVendaComSupabase(): Promise<{ ok: boolean; coun
     const localMap = new Map(localList.map((l) => [l.id, l]))
     const mergedRemote = remoteList.map((rem) => {
       const loc = localMap.get(rem.id)
-      if (!loc) return rem
-      return {
-        ...loc,
-        ...rem,
-        vendedor_nome: rem.vendedor_nome ?? loc.vendedor_nome,
-        comissao_percentual: rem.comissao_percentual ?? loc.comissao_percentual,
-        comissao_valor: rem.comissao_valor ?? loc.comissao_valor,
-        comissao_valor_total: rem.comissao_valor_total ?? loc.comissao_valor_total,
-        comissao_valor_gerado: rem.comissao_valor_gerado ?? loc.comissao_valor_gerado,
-        comissao_gerada: rem.comissao_gerada ?? loc.comissao_gerada,
-        comissao_data_geracao: rem.comissao_data_geracao ?? loc.comissao_data_geracao,
-        pagamento_fabrica: rem.pagamento_fabrica ?? loc.pagamento_fabrica,
-        resultado_liquido: rem.resultado_liquido ?? loc.resultado_liquido,
-        orcamentos: (rem.orcamentos && rem.orcamentos.length > 0 ? rem.orcamentos : loc.orcamentos),
-        orcamento_aprovado_id: rem.orcamento_aprovado_id ?? loc.orcamento_aprovado_id,
-        origem_cancelamento: rem.origem_cancelamento ?? loc.origem_cancelamento,
-        dataAprovacao: rem.dataAprovacao ?? loc.dataAprovacao,
-      }
+      return loc ? mergePedidoRemotoComLocal(rem, loc) : rem
     })
 
     const merged = [...pendingLocal, ...mergedRemote]
@@ -846,7 +853,9 @@ export async function entregarPedidoVenda(
   return { ok: true, pedido }
 }
 
-export async function cancelarPedidoVenda(pedidoId: string): Promise<{ ok: true } | { ok: false; erro: string }> {
+export async function cancelarPedidoVenda(
+  pedidoId: string
+): Promise<{ ok: true; retornouParaProposta?: boolean } | { ok: false; erro: string }> {
   const current = await listPedidosVenda()
   const pedido = current.find((p) => p.id === pedidoId)
   if (!pedido) return { ok: false, erro: 'Pedido não encontrado.' }
@@ -883,11 +892,18 @@ export async function cancelarPedidoVenda(pedidoId: string): Promise<{ ok: true 
     await deleteContaPagarPorPedidoId(pedidoId)
   } catch {}
 
-  // 4. Alterar status para cancelado registrando a origem (proposta ou pedido)
-  pedido.origem_cancelamento = pedido.status === 'proposta' ? 'proposta' : 'pedido'
-  pedido.status = 'cancelado'
-  await updatePedidoVenda(pedido)
-  return { ok: true }
+  // 4. Se for Pedido confirmado (aprovado/faturado), retorna para Proposta preservando todos os orçamentos;
+  //    se já for Proposta, arquiva como cancelada no menu Propostas.
+  if (pedido.status === 'proposta') {
+    pedido.origem_cancelamento = 'proposta'
+    pedido.status = 'cancelado'
+    await updatePedidoVenda(pedido)
+    return { ok: true, retornouParaProposta: false }
+  }
+
+  const revertido = reverterParaPropostaComOrcamentos(pedido)
+  await updatePedidoVenda(revertido)
+  return { ok: true, retornouParaProposta: true }
 }
 
 export async function voltarPedidoVendaStatus(
@@ -898,12 +914,13 @@ export async function voltarPedidoVendaStatus(
   const pedido = current.find((p) => p.id === pedidoId)
   if (!pedido) return { ok: false, erro: 'Pedido não encontrado.' }
 
-  pedido.status = novoStatus
   if (novoStatus === 'proposta') {
-    pedido.origem_cancelamento = null
-    pedido.orcamento_aprovado_id = null
-    pedido.dataAprovacao = null
+    const revertido = reverterParaPropostaComOrcamentos(pedido)
+    await updatePedidoVenda(revertido)
+    return { ok: true }
   }
+
+  pedido.status = novoStatus
   await updatePedidoVenda(pedido)
   return { ok: true }
 }
